@@ -1,0 +1,10 @@
+bin/
+obj/
+dist/
+# Zugangsdaten und Konfiguration nie einchecken
+teams-sync.json
+token.json
+client_secret*.json
+state.json
+*.log
+*.log.1

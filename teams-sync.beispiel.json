@@ -1,0 +1,10 @@
+{
+  "icsUrl": "https://outlook.office365.com/owa/calendar/.../calendar.ics",
+  "kalenderId": "DEINE-KALENDER-ID@group.calendar.google.com",
+  "zeitzone": "Europe/Berlin",
+  "token": "token.json",
+  "clientSecret": "client_secret.json",
+  "log": "sync.log",
+  "loeschSchutzProzent": 50,
+  "pauseMs": 150
+}

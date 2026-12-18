@@ -1,0 +1,699 @@
+// teams-sync.exe – Outlook/Teams-ICS-Feed in einen Google-Kalender spiegeln.
+// Nachfolger eines früheren PowerShell-Skripts (teams-sync.ps1).
+//
+// Unterschiede zum PowerShell-Skript:
+//  * Vergleich über einen Inhalts-Hash, der am Google-Termin selbst hängt
+//    (extendedProperties.private.tsHash). Das Skript verglich SEQUENCE|DTSTAMP –
+//    Outlook setzt DTSTAMP aber bei jedem Abruf neu, daher wurde jeder Lauf alles neu geschrieben.
+//  * Terminliste wird vollständig geblättert (nextPageToken), auch gelöschte Termine.
+//  * Ratenbegrenzung (403 rateLimitExceeded / 429 / 5xx): Wartezeit und Wiederholung statt
+//    „Minimal-Fallback“, der Beschreibung und Ort weggeworfen hat.
+//  * Minimal-Fallback behält iCalUID (sonst entstehen Duplikate).
+//  * Serien: Hauptermin statt zufälliger Ausnahme, EXDATE wird übernommen,
+//    geänderte/abgesagte Einzeltermine (RECURRENCE-ID) werden als Ausnahme gesetzt.
+//  * VALARM-Unterblöcke überschreiben keine Termin-Felder mehr.
+//  * Löschschutz bei leerem oder stark geschrumpftem Feed, Sperre gegen Doppelstart,
+//    Log-Rotation ab 5 MB, Trockenlauf (--trocken) ohne Schreibzugriff.
+
+using System.Globalization;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Xml;
+
+namespace TeamsSync;
+
+record Prop(string Name, string Params, string Value);
+
+sealed class VEvent
+{
+    public readonly List<Prop> Props = new();
+    public Prop? Get(string n) => Props.FirstOrDefault(p => p.Name == n);
+    public string Val(string n) => Get(n)?.Value ?? "";
+    public IEnumerable<Prop> All(string n) => Props.Where(p => p.Name == n);
+    public string Uid => Val("UID");
+    public bool IsOverride => Get("RECURRENCE-ID") != null;
+    public bool IsCancelled => Val("STATUS").Equals("CANCELLED", StringComparison.OrdinalIgnoreCase);
+}
+
+static class Ics
+{
+    public static List<VEvent> Parse(string text)
+    {
+        text = text.Replace("\r\n", "\n").Replace('\r', '\n');
+        var lines = new List<string>();
+        foreach (var raw in text.Split('\n'))
+        {
+            if (raw.Length > 0 && (raw[0] == ' ' || raw[0] == '\t') && lines.Count > 0) lines[^1] += raw[1..];
+            else lines.Add(raw);
+        }
+        var list = new List<VEvent>();
+        VEvent? cur = null;
+        int nested = 0;
+        foreach (var l in lines)
+        {
+            if (l == "BEGIN:VEVENT") { cur = new VEvent(); nested = 0; continue; }
+            if (cur == null) continue;
+            if (l == "END:VEVENT") { if (cur.Uid != "") list.Add(cur); cur = null; continue; }
+            if (l.StartsWith("BEGIN:", StringComparison.Ordinal)) { nested++; continue; }
+            if (l.StartsWith("END:", StringComparison.Ordinal)) { if (nested > 0) nested--; continue; }
+            if (nested > 0) continue; // z. B. VALARM
+            var p = ParseLine(l);
+            if (p != null) cur.Props.Add(p);
+        }
+        return list;
+    }
+
+    static Prop? ParseLine(string l)
+    {
+        bool q = false; int colon = -1;
+        for (int i = 0; i < l.Length; i++)
+        {
+            if (l[i] == '"') q = !q;
+            else if (l[i] == ':' && !q) { colon = i; break; }
+        }
+        if (colon <= 0) return null;
+        var head = l[..colon];
+        int semi = head.IndexOf(';');
+        var name = (semi < 0 ? head : head[..semi]).ToUpperInvariant();
+        return new Prop(name, semi < 0 ? "" : head[(semi + 1)..], l[(colon + 1)..]);
+    }
+
+    public static string Param(string pars, string key)
+    {
+        foreach (var part in SplitUnquoted(pars, ';'))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0 && part[..eq].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                return part[(eq + 1)..].Trim().Trim('"');
+        }
+        return "";
+    }
+
+    static IEnumerable<string> SplitUnquoted(string s, char sep)
+    {
+        var sb = new StringBuilder(); bool q = false;
+        foreach (var c in s)
+        {
+            if (c == '"') q = !q;
+            if (c == sep && !q) { yield return sb.ToString(); sb.Clear(); }
+            else sb.Append(c);
+        }
+        if (sb.Length > 0) yield return sb.ToString();
+    }
+
+    public static string Unescape(string v)
+    {
+        var sb = new StringBuilder(v.Length);
+        for (int i = 0; i < v.Length; i++)
+        {
+            if (v[i] == '\\' && i + 1 < v.Length)
+            {
+                char n = v[++i];
+                sb.Append(n is 'n' or 'N' ? '\n' : n);
+            }
+            else sb.Append(v[i]);
+        }
+        return sb.ToString();
+    }
+}
+
+sealed class Zonen
+{
+    public readonly string Default;
+    readonly HashSet<string> gemeldet = new();
+    readonly Action<string> log;
+    public Zonen(string def, Action<string> log) { Default = def; this.log = log; }
+
+    public string Map(string tzid)
+    {
+        if (string.IsNullOrWhiteSpace(tzid)) return Default;
+        if (tzid.Contains('/') && TimeZoneInfo.TryConvertIanaIdToWindowsId(tzid, out _)) return tzid;
+        if (TimeZoneInfo.TryConvertWindowsIdToIanaId(tzid, out var iana) && iana != null) return iana;
+        if (tzid.StartsWith("W. Europe", StringComparison.OrdinalIgnoreCase)) return "Europe/Berlin";
+        if (tzid.StartsWith("India", StringComparison.OrdinalIgnoreCase)) return "Asia/Kolkata";
+        if (gemeldet.Add(tzid)) log($"unbekannte Zeitzone '{tzid}' -> {Default}");
+        return Default;
+    }
+
+    public DateTime ToUtc(DateTime local, string iana)
+    {
+        try { return TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), TimeZoneInfo.FindSystemTimeZoneById(iana)); }
+        catch { return TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), TimeZoneInfo.FindSystemTimeZoneById(Default)); }
+    }
+}
+
+sealed class Config
+{
+    public string IcsUrl = "";
+    public string KalenderId = "";
+    public string Zeitzone = "Europe/Berlin";
+    public string Token = "token.json";
+    public string ClientSecret = "client_secret.json";
+    public string Log = "sync.log";
+    public int LoeschSchutzProzent = 50;
+    public int PauseMs = 150;
+}
+
+sealed class FatalException(string m) : Exception(m);
+
+static class Program
+{
+    static readonly HttpClient Http = new(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.All })
+    { Timeout = TimeSpan.FromSeconds(120) };
+    static string accessToken = "";
+    static string logPath = "";
+    static bool trocken;
+    static bool aufraeumen;
+    static bool kontingentErschoepft;
+    static Zonen zonen = null!;
+    static Config cfg = null!;
+    static string basisUrl = "";
+
+    static void Log(string m)
+    {
+        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {m}";
+        Console.WriteLine(line);
+        if (trocken || logPath == "") return;
+        try { File.AppendAllText(logPath, line + Environment.NewLine, new UTF8Encoding(false)); } catch { }
+    }
+
+    static int Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        string ordner = AppContext.BaseDirectory;
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i].ToLowerInvariant())
+            {
+                case "--ordner": ordner = args[++i]; break;
+                case "--trocken": trocken = true; break;
+                case "--aufraeumen": aufraeumen = true; break;
+                case "--hilfe": case "-h": case "/?": case "--help":
+                    Console.WriteLine("""
+                        teams-sync.exe – ICS-Feed (Outlook/Teams) in einen Google-Kalender spiegeln
+
+                          teams-sync.exe [--ordner <Pfad>] [--trocken] [--aufraeumen]
+
+                          --ordner      Ordner mit teams-sync.json, Token und Log (Standard: Ordner der exe)
+                          --trocken     nur lesen und anzeigen, was geändert würde (kein Schreiben, kein Log)
+                          --aufraeumen  Löschschutz aus: alles im Zielkalender löschen, was nicht im Feed steht
+
+                        teams-sync.json:
+                          { "icsUrl": "...", "kalenderId": "...@group.calendar.google.com",
+                            "zeitzone": "Europe/Berlin", "token": "token.json",
+                            "clientSecret": "client_secret.json", "log": "sync.log",
+                            "loeschSchutzProzent": 50, "pauseMs": 150 }
+                        Exit-Code: 0 = ok, 1 = Einzelfehler, 2 = Abbruch, 3 = läuft schon.
+                        """);
+                    return 0;
+                default:
+                    Console.Error.WriteLine($"Unbekanntes Argument: {args[i]} (siehe --hilfe)");
+                    return 2;
+            }
+        }
+
+        using var mutex = new Mutex(false, @"Global\TeamsSyncHermes");
+        bool haveLock;
+        try { haveLock = mutex.WaitOne(0); } catch (AbandonedMutexException) { haveLock = true; }
+        if (!haveLock) { Console.Error.WriteLine("teams-sync läuft bereits – beendet."); return 3; }
+
+        try
+        {
+            cfg = LadeConfig(ordner);
+            logPath = Pfad(ordner, cfg.Log);
+            RotiereLog();
+            zonen = new Zonen(cfg.Zeitzone, Log);
+            basisUrl = $"https://www.googleapis.com/calendar/v3/calendars/{Uri.EscapeDataString(cfg.KalenderId)}/events";
+            if (trocken) Log("TROCKENLAUF – es wird nichts geschrieben");
+            return Lauf(ordner).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Log("ABBRUCH: " + (ex is FatalException ? ex.Message : ex.ToString()));
+            return 2;
+        }
+        finally { if (haveLock) mutex.ReleaseMutex(); }
+    }
+
+    static string Pfad(string ordner, string p) => Path.IsPathRooted(p) ? p : Path.Combine(ordner, p);
+
+    static Config LadeConfig(string ordner)
+    {
+        var f = Path.Combine(ordner, "teams-sync.json");
+        if (!File.Exists(f)) throw new FatalException($"Konfiguration fehlt: {f} (siehe --hilfe)");
+        var j = JsonNode.Parse(File.ReadAllText(f))!.AsObject();
+        var c = new Config();
+        string S(string k, string d) => j[k]?.GetValue<string>() ?? d;
+        c.IcsUrl = S("icsUrl", "");
+        c.KalenderId = S("kalenderId", "");
+        c.Zeitzone = S("zeitzone", c.Zeitzone);
+        c.Token = S("token", c.Token);
+        c.ClientSecret = S("clientSecret", c.ClientSecret);
+        c.Log = S("log", c.Log);
+        c.LoeschSchutzProzent = j["loeschSchutzProzent"]?.GetValue<int>() ?? c.LoeschSchutzProzent;
+        c.PauseMs = j["pauseMs"]?.GetValue<int>() ?? c.PauseMs;
+        if (c.IcsUrl == "" || c.KalenderId == "") throw new FatalException("icsUrl und kalenderId müssen in teams-sync.json stehen");
+        return c;
+    }
+
+    static void RotiereLog()
+    {
+        try
+        {
+            if (!trocken && File.Exists(logPath) && new FileInfo(logPath).Length > 5 * 1024 * 1024)
+                File.Move(logPath, logPath + ".1", true);
+        }
+        catch { }
+    }
+
+    // ---------------- OAuth ----------------
+    static async Task HoleToken(string ordner)
+    {
+        var tokPath = Pfad(ordner, cfg.Token);
+        if (!File.Exists(tokPath)) throw new FatalException($"Token fehlt: {tokPath}");
+        var tok = JsonNode.Parse(File.ReadAllText(tokPath))!;
+        string? refresh = tok["refresh_token"]?.GetValue<string>();
+        string? cid = tok["client_id"]?.GetValue<string>();
+        string? csec = tok["client_secret"]?.GetValue<string>();
+        string tokenUri = tok["token_uri"]?.GetValue<string>() ?? "https://oauth2.googleapis.com/token";
+        if (cid == null || csec == null)
+        {
+            var sp = Pfad(ordner, cfg.ClientSecret);
+            if (!File.Exists(sp)) throw new FatalException($"Client-Secret fehlt: {sp}");
+            var s = JsonNode.Parse(File.ReadAllText(sp))!;
+            var inst = s["installed"] ?? s["web"] ?? s;
+            cid = inst["client_id"]?.GetValue<string>();
+            csec = inst["client_secret"]?.GetValue<string>();
+        }
+        if (refresh == null || cid == null || csec == null) throw new FatalException("refresh_token/client_id/client_secret unvollständig");
+
+        for (int versuch = 0; ; versuch++)
+        {
+            try
+            {
+                using var res = await Http.PostAsync(tokenUri, new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["grant_type"] = "refresh_token", ["refresh_token"] = refresh, ["client_id"] = cid, ["client_secret"] = csec
+                }));
+                var txt = await res.Content.ReadAsStringAsync();
+                if (!res.IsSuccessStatusCode)
+                {
+                    if ((int)res.StatusCode >= 500 && versuch < 3) { await Task.Delay(5000 * (versuch + 1)); continue; }
+                    throw new FatalException($"Token-Erneuerung HTTP {(int)res.StatusCode}: {Kurz(txt)}");
+                }
+                accessToken = JsonNode.Parse(txt)!["access_token"]!.GetValue<string>();
+                return;
+            }
+            catch (HttpRequestException ex) when (versuch < 3) { Log($"Token: Netzfehler ({ex.Message}), neuer Versuch"); await Task.Delay(5000 * (versuch + 1)); }
+        }
+    }
+
+    // ---------------- HTTP mit Wiederholung ----------------
+    static async Task<(int Status, string Body)> Api(HttpMethod m, string url, JsonNode? body = null)
+    {
+        for (int versuch = 0; ; versuch++)
+        {
+            int status; string txt; TimeSpan? retryAfter = null;
+            try
+            {
+                using var req = new HttpRequestMessage(m, url);
+                req.Headers.Authorization = new("Bearer", accessToken);
+                if (body != null) req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+                using var res = await Http.SendAsync(req);
+                status = (int)res.StatusCode;
+                txt = await res.Content.ReadAsStringAsync();
+                retryAfter = res.Headers.RetryAfter?.Delta;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                if (versuch >= 4) return (0, ex.Message);
+                await Task.Delay(TimeSpan.FromSeconds(3 * (versuch + 1)));
+                continue;
+            }
+
+            bool rate = status == 429 || status >= 500 ||
+                        (status == 403 && (txt.Contains("rateLimitExceeded") || txt.Contains("userRateLimitExceeded")));
+            if (rate && versuch < 6)
+            {
+                var warte = retryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, versuch + 1) + Random.Shared.NextDouble());
+                if (versuch >= 2) Log($"HTTP {status} (Ratenbegrenzung), warte {warte.TotalSeconds:0} s");
+                await Task.Delay(warte);
+                continue;
+            }
+            if (status == 403 && (txt.Contains("quotaExceeded") || txt.Contains("usageLimits")))
+                kontingentErschoepft = true;
+            return (status, txt);
+        }
+    }
+
+    static string Kurz(string s)
+    {
+        try
+        {
+            var msg = JsonNode.Parse(s)?["error"]?["message"]?.GetValue<string>();
+            if (msg != null) return msg;
+        }
+        catch { }
+        s = s.Replace('\n', ' ').Replace('\r', ' ');
+        return s.Length > 300 ? s[..300] + "…" : s;
+    }
+
+    static bool Ok(int s) => s is >= 200 and < 300;
+
+    // ---------------- Termin-Körper ----------------
+    static (DateTime Dt, bool IsDate, bool Utc, string Tz)? ParseDt(Prop? p)
+    {
+        if (p == null) return null;
+        var v = p.Value.Trim();
+        if (v.Contains(',')) v = v[..v.IndexOf(',')];
+        bool isDate = Ics.Param(p.Params, "VALUE").Equals("DATE", StringComparison.OrdinalIgnoreCase) || (v.Length == 8 && v.All(char.IsDigit));
+        if (isDate && DateTime.TryParseExact(v[..8], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
+            return (d, true, false, "");
+        bool utc = v.EndsWith('Z');
+        var core = utc ? v[..^1] : v;
+        if (DateTime.TryParseExact(core, "yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
+            return (dt, false, utc, utc ? "" : zonen.Map(Ics.Param(p.Params, "TZID")));
+        return null;
+    }
+
+    static JsonObject GZeit((DateTime Dt, bool IsDate, bool Utc, string Tz) t)
+    {
+        if (t.IsDate) return new JsonObject { ["date"] = t.Dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) };
+        var iso = t.Dt.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
+        return t.Utc
+            ? new JsonObject { ["dateTime"] = iso + "Z", ["timeZone"] = zonen.Default }
+            : new JsonObject { ["dateTime"] = iso, ["timeZone"] = t.Tz };
+    }
+
+    static (JsonObject Start, JsonObject End)? StartEnde(VEvent e)
+    {
+        var s = ParseDt(e.Get("DTSTART"));
+        if (s == null) return null;
+        var en = ParseDt(e.Get("DTEND"));
+        if (en == null)
+        {
+            var st = s.Value;
+            TimeSpan dauer = st.IsDate ? TimeSpan.FromDays(1) : TimeSpan.Zero;
+            var dur = e.Val("DURATION");
+            if (dur != "") { try { dauer = XmlConvert.ToTimeSpan(dur.Replace("W", "D")); } catch { } }
+            en = (st.Dt + dauer, st.IsDate, st.Utc, st.Tz);
+        }
+        return (GZeit(s.Value), GZeit(en.Value));
+    }
+
+    static readonly Regex UntilDatum = new(@"UNTIL=(\d{8})(?=;|$)", RegexOptions.Compiled);
+    static readonly Regex UntilOhneZ = new(@"UNTIL=(\d{8}T\d{6})(?=;|$)", RegexOptions.Compiled);
+
+    static List<string> Wiederholung(VEvent e, bool mitAusnahmen)
+    {
+        var r = new List<string>();
+        foreach (var p in e.All("RRULE"))
+        {
+            var rule = UntilDatum.Replace(p.Value, "UNTIL=$1T235959Z");
+            rule = UntilOhneZ.Replace(rule, "UNTIL=$1Z");
+            r.Add("RRULE:" + rule);
+        }
+        if (r.Count == 0 || !mitAusnahmen) return r;
+        foreach (var name in new[] { "EXDATE", "RDATE" })
+            foreach (var p in e.All(name))
+            {
+                var werte = p.Value.Trim();
+                if (werte == "") continue;
+                string par;
+                if (Ics.Param(p.Params, "VALUE").Equals("DATE", StringComparison.OrdinalIgnoreCase) || (werte.Length == 8 && werte.All(char.IsDigit))) par = ";VALUE=DATE";
+                else if (werte.EndsWith('Z')) par = "";
+                else par = ";TZID=" + zonen.Map(Ics.Param(p.Params, "TZID"));
+                r.Add($"{name}{par}:{werte}");
+            }
+        return r;
+    }
+
+    enum Stufe { Voll, OhneAusnahmen, OhneSerie, Minimal }
+
+    static JsonObject? Koerper(VEvent e, Stufe stufe, bool istInstanz)
+    {
+        var se = StartEnde(e);
+        if (se == null) return null;
+        var b = new JsonObject { ["summary"] = Ics.Unescape(e.Val("SUMMARY")) };
+        if (stufe != Stufe.Minimal)
+        {
+            b["location"] = Ics.Unescape(e.Val("LOCATION"));
+            b["description"] = Ics.Unescape(e.Val("DESCRIPTION"));
+            bool frei = e.Val("TRANSP").Equals("TRANSPARENT", StringComparison.OrdinalIgnoreCase)
+                        || e.Val("X-MICROSOFT-CDO-BUSYSTATUS").Equals("FREE", StringComparison.OrdinalIgnoreCase);
+            b["transparency"] = frei ? "transparent" : "opaque";
+            if (e.Val("CLASS").Equals("PRIVATE", StringComparison.OrdinalIgnoreCase)) b["visibility"] = "private";
+        }
+        b["start"] = se.Value.Start;
+        b["end"] = se.Value.End;
+        b["status"] = "confirmed";
+        if (!istInstanz)
+        {
+            b["iCalUID"] = e.Uid;
+            if (stufe is Stufe.Voll or Stufe.OhneAusnahmen)
+            {
+                var rec = Wiederholung(e, stufe == Stufe.Voll);
+                if (rec.Count > 0) b["recurrence"] = new JsonArray(rec.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
+            }
+        }
+        return b;
+    }
+
+    static string Hash(JsonObject b)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(b.ToJsonString()));
+        return Convert.ToHexString(bytes)[..20];
+    }
+
+    static void SetzeHash(JsonObject b, string h) =>
+        b["extendedProperties"] = new JsonObject { ["private"] = new JsonObject { ["tsHash"] = h } };
+
+    static string? HashVon(JsonNode item) => item["extendedProperties"]?["private"]?["tsHash"]?.GetValue<string>();
+
+    static async Task Pause() { if (cfg.PauseMs > 0) await Task.Delay(cfg.PauseMs); }
+
+    /// Schreibt einen Termin mit Ausweichstufen. Liefert die Google-ID oder null.
+    static async Task<string?> Schreibe(HttpMethod m, string url, VEvent e, bool istInstanz, string hash, string was)
+    {
+        var stufen = istInstanz ? new[] { Stufe.Voll, Stufe.Minimal }
+                                : new[] { Stufe.Voll, Stufe.OhneAusnahmen, Stufe.OhneSerie, Stufe.Minimal };
+        string letzter = "";
+        foreach (var st in stufen)
+        {
+            if (st == Stufe.OhneAusnahmen && !e.All("EXDATE").Any() && !e.All("RDATE").Any()) continue;
+            if (st == Stufe.OhneSerie && e.Get("RRULE") == null) continue;
+            var b = Koerper(e, st, istInstanz);
+            if (b == null) { Log($"FEHLER {was} {e.Uid}: DTSTART nicht lesbar"); return null; }
+            SetzeHash(b, hash);
+            var (s, txt) = await Api(m, url, b);
+            await Pause();
+            if (Ok(s))
+            {
+                if (st != Stufe.Voll) Log($"{was} nur in Stufe {st} übernommen: {e.Uid} (vorher: {letzter})");
+                try { return JsonNode.Parse(txt)?["id"]?.GetValue<string>() ?? ""; } catch { return ""; }
+            }
+            letzter = $"HTTP {s} {Kurz(txt)}";
+            // Nur Inhaltsfehler (400) rechtfertigen eine abgespeckte Fassung.
+            if (s != 400) break;
+        }
+        Log($"FEHLER {was} {e.Uid}: {letzter}");
+        return null;
+    }
+
+    static string InstanzStempel(VEvent ov)
+    {
+        var r = ParseDt(ov.Get("RECURRENCE-ID"))!.Value;
+        if (r.IsDate) return r.Dt.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        var utc = r.Utc ? r.Dt : zonen.ToUtc(r.Dt, r.Tz);
+        return utc.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+    }
+
+    // ---------------- Hauptlauf ----------------
+    static async Task<int> Lauf(string ordner)
+    {
+        await HoleToken(ordner);
+
+        // ICS laden
+        string ics = "";
+        for (int v = 0; ; v++)
+        {
+            try
+            {
+                using var res = await Http.GetAsync(cfg.IcsUrl);
+                ics = await res.Content.ReadAsStringAsync();
+                if (res.IsSuccessStatusCode && ics.Contains("BEGIN:VCALENDAR")) break;
+                if (v >= 2) throw new FatalException($"ICS HTTP {(int)res.StatusCode}, kein VCALENDAR");
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                if (v >= 2) throw new FatalException("ICS nicht ladbar: " + ex.Message);
+            }
+            await Task.Delay(TimeSpan.FromSeconds(10 * (v + 1)));
+        }
+
+        var alle = Ics.Parse(ics);
+        Log($"ICS geladen: {alle.Count} VEVENTs");
+
+        // Hauptermine und Ausnahmen trennen
+        var master = new Dictionary<string, VEvent>();
+        var ausnahmen = new List<VEvent>();
+        int ohneDtstart = 0;
+        foreach (var e in alle)
+        {
+            if (e.Get("DTSTART") == null) { ohneDtstart++; continue; }
+            if (e.IsOverride) { ausnahmen.Add(e); continue; }
+            master[e.Uid] = e;
+        }
+        // Ausnahmen ohne Hauptermin im Feed werden als eigenständige Termine behandelt
+        foreach (var ov in ausnahmen.Where(o => !master.ContainsKey(o.Uid)).ToList())
+        {
+            if (!ov.IsCancelled) master[ov.Uid] = ov;
+            ausnahmen.Remove(ov);
+        }
+        var abgesagt = master.Values.Where(e => e.IsCancelled).Select(e => e.Uid).ToList();
+        foreach (var u in abgesagt) master.Remove(u);
+        Log($"Hauptermine: {master.Count}, Serien-Ausnahmen: {ausnahmen.Count}, abgesagt: {abgesagt.Count}" + (ohneDtstart > 0 ? $", ohne DTSTART: {ohneDtstart}" : ""));
+
+        // Vorhandene Google-Termine vollständig lesen
+        var items = new List<JsonNode>();
+        string? page = null;
+        do
+        {
+            var url = $"{basisUrl}?maxResults=2500&showDeleted=true" + (page != null ? "&pageToken=" + Uri.EscapeDataString(page) : "");
+            var (s, txt) = await Api(HttpMethod.Get, url);
+            if (!Ok(s)) throw new FatalException($"Terminliste HTTP {s}: {Kurz(txt)}");
+            var j = JsonNode.Parse(txt)!;
+            foreach (var it in j["items"]?.AsArray() ?? new JsonArray()) if (it != null) items.Add(it);
+            page = j["nextPageToken"]?.GetValue<string>();
+        } while (page != null);
+
+        var gMaster = new Dictionary<string, List<JsonNode>>();
+        var gById = new Dictionary<string, JsonNode>();
+        foreach (var it in items)
+        {
+            var id = it["id"]?.GetValue<string>() ?? "";
+            gById[id] = it;
+            if (it["recurringEventId"] != null) continue;
+            var uid = it["iCalUID"]?.GetValue<string>();
+            if (uid == null) continue;
+            if (!gMaster.TryGetValue(uid, out var l)) gMaster[uid] = l = new();
+            l.Add(it);
+        }
+        static bool Aktiv(JsonNode it) => it["status"]?.GetValue<string>() != "cancelled";
+        int gAktiv = gMaster.Values.Count(l => l.Any(Aktiv));
+        Log($"Google: {items.Count} Einträge, davon {gAktiv} aktive Hauptermine");
+
+        int neu = 0, upd = 0, gleich = 0, del = 0, err = 0, ausn = 0;
+        var masterIds = new Dictionary<string, string>();
+        var neuGeschrieben = new HashSet<string>();
+        var duplikate = new List<JsonNode>();
+
+        foreach (var e in master.Values)
+        {
+            if (kontingentErschoepft) break;
+            var full = Koerper(e, Stufe.Voll, false);
+            if (full == null) { err++; Log($"FEHLER {e.Uid}: DTSTART nicht lesbar"); continue; }
+            var h = Hash(full);
+            gMaster.TryGetValue(e.Uid, out var vorhanden);
+            var ziel = vorhanden?.FirstOrDefault(Aktiv) ?? vorhanden?.FirstOrDefault();
+            if (vorhanden != null) duplikate.AddRange(vorhanden.Where(x => x != ziel && Aktiv(x)));
+
+            if (ziel != null)
+            {
+                var gid = ziel["id"]!.GetValue<string>();
+                masterIds[e.Uid] = gid;
+                if (Aktiv(ziel) && HashVon(ziel) == h) { gleich++; continue; }
+                if (trocken) { upd++; Log($"würde ändern: {Kurz1(e)}" + (Aktiv(ziel) ? "" : " (wiederherstellen)")); continue; }
+                var r = await Schreibe(HttpMethod.Put, $"{basisUrl}/{Uri.EscapeDataString(gid)}", e, false, h, "Ändern");
+                if (r != null) { upd++; neuGeschrieben.Add(e.Uid); } else err++;
+            }
+            else
+            {
+                if (trocken) { neu++; Log($"würde anlegen: {Kurz1(e)}"); continue; }
+                var r = await Schreibe(HttpMethod.Post, basisUrl, e, false, h, "Anlegen");
+                if (r != null) { neu++; neuGeschrieben.Add(e.Uid); if (r != "") masterIds[e.Uid] = r; } else err++;
+            }
+        }
+
+        // Serien-Ausnahmen (geänderte oder abgesagte Einzeltermine)
+        foreach (var ov in ausnahmen)
+        {
+            if (kontingentErschoepft) break;
+            if (!masterIds.TryGetValue(ov.Uid, out var mid) || ParseDt(ov.Get("RECURRENCE-ID")) == null) continue;
+            var iid = $"{mid}_{InstanzStempel(ov)}";
+            var url = $"{basisUrl}/{Uri.EscapeDataString(iid)}";
+            gById.TryGetValue(iid, out var gi);
+            bool serieNeu = neuGeschrieben.Contains(ov.Uid);
+
+            if (ov.IsCancelled)
+            {
+                if (gi != null && !Aktiv(gi) && !serieNeu) { gleich++; continue; }
+                if (trocken) { ausn++; Log($"würde Einzeltermin absagen: {Kurz1(ov)} [{iid}]"); await PruefeInstanz(url, iid); continue; }
+                var (s, txt) = await Api(HttpMethod.Delete, url);
+                await Pause();
+                if (Ok(s) || s is 404 or 410) ausn++;
+                else { err++; Log($"FEHLER Absage {iid}: HTTP {s} {Kurz(txt)}"); }
+                continue;
+            }
+
+            var body = Koerper(ov, Stufe.Voll, true);
+            if (body == null) { err++; continue; }
+            var h = Hash(body);
+            if (gi != null && Aktiv(gi) && HashVon(gi) == h && !serieNeu) { gleich++; continue; }
+            if (trocken) { ausn++; Log($"würde Einzeltermin setzen: {Kurz1(ov)} [{iid}]"); await PruefeInstanz(url, iid); continue; }
+            var rr = await Schreibe(HttpMethod.Put, url, ov, true, h, "Einzeltermin");
+            if (rr != null) ausn++; else err++;
+        }
+
+        // Löschen: Termine, die nicht mehr im Feed stehen, und Duplikate
+        var weg = gMaster.Where(kv => !master.ContainsKey(kv.Key)).SelectMany(kv => kv.Value).Where(Aktiv).ToList();
+        weg.AddRange(duplikate);
+        int grenze = gAktiv * cfg.LoeschSchutzProzent / 100;
+        if (weg.Count > 0 && master.Count == 0)
+        {
+            Log($"LÖSCHSCHUTZ: Feed ist leer – {weg.Count} Löschungen ausgelassen");
+            err++;
+        }
+        else if (weg.Count > 0 && master.Count < grenze && !aufraeumen)
+        {
+            Log($"LÖSCHSCHUTZ: Feed hat nur {master.Count} Termine bei {gAktiv} in Google – {weg.Count} Löschungen ausgelassen");
+            err++;
+        }
+        else
+        {
+            if (weg.Count > 0) Log($"zu löschen: {weg.Count}" + (aufraeumen ? " (Aufräumlauf)" : ""));
+            foreach (var it in weg)
+            {
+                if (kontingentErschoepft) break;
+                var gid = it["id"]!.GetValue<string>();
+                var titel = it["summary"]?.GetValue<string>() ?? "";
+                if (trocken) { del++; if (del <= 25) Log($"würde löschen: {titel} ({it["start"]?["dateTime"] ?? it["start"]?["date"]})"); continue; }
+                var (s, txt) = await Api(HttpMethod.Delete, $"{basisUrl}/{Uri.EscapeDataString(gid)}");
+                await Pause();
+                if (Ok(s) || s is 404 or 410) { del++; if (del % 1000 == 0) Log($"… {del} gelöscht"); }
+                else { err++; Log($"LÖSCHFEHLER {it["iCalUID"]}: HTTP {s} {Kurz(txt)}"); }
+            }
+        }
+
+        if (kontingentErschoepft) { err++; Log("Google-Kontingent erschöpft (quotaExceeded) – Rest im nächsten Lauf"); }
+        Log($"fertig: neu={neu} geändert={upd} unverändert={gleich} einzeltermine={ausn} gelöscht={del} fehler={err}");
+        return err > 0 ? 1 : 0;
+    }
+
+    static async Task PruefeInstanz(string url, string iid)
+    {
+        var (s, _) = await Api(HttpMethod.Get, url);
+        Log(Ok(s) ? $"  Instanz {iid} vorhanden" : $"  Instanz {iid} nicht gefunden (HTTP {s})");
+    }
+
+    static string Kurz1(VEvent e)
+    {
+        var t = Ics.Unescape(e.Val("SUMMARY"));
+        var d = e.Val("RECURRENCE-ID") != "" ? e.Val("RECURRENCE-ID") : e.Val("DTSTART");
+        return $"{t} ({d})";
+    }
+}
