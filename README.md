@@ -1,37 +1,55 @@
 # teams-sync
 
+<img src="icon/teams-sync-256.png" width="96" align="right" alt="Programmsymbol">
+
 Spiegelt einen Outlook/Teams-Kalender (veröffentlichter ICS-Link) in einen Google-Kalender.
-Kommandozeilenprogramm in C# (.NET 8), eine Datei, rund 200 KB. Gedacht für einen Lauf alle
-paar Minuten per Aufgabenplanung.
+C# (.NET 8, Windows Forms), eine Datei, rund 260 KB. Mit Oberfläche zum Einrichten; den Abgleich
+selbst erledigt eine geplante Aufgabe alle paar Minuten.
 
-## Bauen
+## Oberfläche
+
+Doppelklick auf `teams-sync.exe` öffnet das Fenster. Arbeitsordner ist der Ordner der EXE
+(anderer Ordner: `--gui --ordner <Pfad>`).
+
+- **Quelle:** ICS-Adresse eintragen; „Prüfen“ lädt den Feed und zählt Termine, Serien und Einzeltermine.
+- **Google-Konto:** „Client-Datei …“ übernimmt die `client_secret.json` (OAuth-Client vom Typ
+  „Desktop-App“). „Anmelden …“ öffnet den Browser und nimmt die Rückleitung auf
+  `http://127.0.0.1:<freier Port>/` entgegen (Loopback mit PKCE). Das Ergebnis landet in `token.json`.
+- **Zielkalender:** Auswahl aus allen beschreibbaren Kalendern des Kontos, „Neuer Kalender …“ legt
+  einen an. Hauptkalender und Kalenderwechsel nur nach Rückfrage.
+- **Automatik:** zeigt den Zustand der geplanten Aufgabe „Teams-Sync“; „Einrichten …“ legt sie per
+  `schtasks` an (als SYSTEM, Intervall wählbar, fragt nach Adminrechten).
+- **Trockenlauf** mit den Werten im Fenster, ohne zu speichern; **Jetzt synchronisieren** speichert vorher.
+- `teams-sync.json` wird ersetzt statt neu geschrieben: unbekannte Schlüssel bleiben erhalten, die
+  Vorversion liegt danach als `.alt` daneben.
+
+## Aufruf ohne Oberfläche
 
 ```
-dotnet publish -c Release -o dist
+teams-sync.exe --sync [--ordner <Pfad>] [--trocken] [--aufraeumen]
 ```
 
-`RollForward=Major` ist gesetzt, die EXE läuft also auch mit neueren .NET-Laufzeiten.
-
-## Aufruf
-
-```
-teams-sync.exe [--ordner <Pfad>] [--trocken] [--aufraeumen]
-```
-
+- Ohne Argumente läuft der Abgleich automatisch, wenn der Aufruf von SYSTEM oder aus einer nicht
+  interaktiven Sitzung kommt (geplante Aufgabe, SSH). `--trocken` und `--aufraeumen` schalten
+  ebenfalls in den Abgleich.
 - `--ordner`: Ordner mit `teams-sync.json`, Token und Log (Standard: Ordner der EXE)
 - `--trocken`: nur lesen und anzeigen, was passieren würde; schreibt weder in Google noch ins Log
-- `--aufraeumen`: Löschschutz aus – alles im Zielkalender löschen, was nicht im Feed steht
-- Rückgabewert: 0 ok, 1 Einzelfehler, 2 Abbruch, 3 läuft schon (Mutex)
+- `--aufraeumen`: Löschschutz aus – alles im Zielkalender löschen, was nicht im Feed steht, auch
+  Termine, die nicht von der Synchronisierung stammen
+- Rückgabewert: 0 ok, 1 Einzelfehler, 2 Abbruch, 3 läuft schon
+- Die EXE ist eine Windows-Anwendung: Aus cmd/PowerShell gestartet wartet die Konsole nicht auf sie.
+  Die Ausgabe erscheint trotzdem, Rückgabewert und Ergebnis stehen in `sync.log`.
 
 ## Einrichten
 
 1. ICS-Link des Kalenders in Outlook veröffentlichen (Einstellungen → Kalender → Freigegebene
    Kalender → Kalender veröffentlichen).
-2. Google-Kalender anlegen und seine ID notieren (Kalendereinstellungen → Kalender integrieren).
-3. In der Google Cloud Console einen OAuth-Client (Desktop-App) mit der Calendar-API anlegen und
-   `client_secret.json` herunterladen. Mit einem beliebigen OAuth-Werkzeug einmal anmelden und das
-   Ergebnis (mit `refresh_token`) als `token.json` ablegen.
-4. `teams-sync.beispiel.json` nach `teams-sync.json` kopieren und ausfüllen:
+2. In der Google Cloud Console ein Projekt mit der Google Calendar API anlegen, einen OAuth-Client
+   vom Typ „Desktop-App“ erstellen und die `client_secret.json` herunterladen.
+3. `teams-sync.exe` in einen eigenen Ordner legen, starten, Client-Datei laden, anmelden,
+   Zielkalender wählen, „Einrichten …“ für die Automatik.
+
+Ohne Oberfläche: `teams-sync.beispiel.json` nach `teams-sync.json` kopieren und ausfüllen.
 
 | Feld | Bedeutung |
 |---|---|
@@ -44,13 +62,16 @@ teams-sync.exe [--ordner <Pfad>] [--trocken] [--aufraeumen]
 
 `token.json` darf `client_id`/`client_secret` selbst enthalten, sonst wird `client_secret.json`
 gelesen (Format `installed` oder `web`). **Token, Client-Secret und `teams-sync.json` gehören nie
-ins Repository** – sie stehen in `.gitignore`.
+ins Repository** – sie stehen in `.gitignore`. Die EXE enthält selbst keine Zugangsdaten.
 
 ## Wie abgeglichen wird
 
-- Jeder Google-Termin trägt einen Inhalts-Hash (`extendedProperties.private.tsHash`); nur geänderte
-  Termine werden geschrieben. Outlook setzt `DTSTAMP` bei jedem Abruf neu, darauf kann man sich
-  nicht verlassen.
+- Jeder Google-Termin trägt einen Inhalts-Fingerabdruck (`extendedProperties.private.tsHash`); nur
+  geänderte Termine werden geschrieben. Outlook setzt `DTSTAMP` bei jedem Abruf neu, darauf kann man
+  sich nicht verlassen.
+- **Gelöscht werden nur Termine, die die Synchronisierung selbst angelegt hat** und die nicht mehr im
+  Feed stehen. Eigene Termine im Zielkalender bleiben unangetastet (außer mit `--aufraeumen`) – auch
+  ein versehentlich gewählter Hauptkalender nimmt so keinen Schaden.
 - Die Terminliste wird vollständig geblättert, gelöschte Termine eingeschlossen.
 - Serien: Haupttermin bleibt Haupttermin, `RECURRENCE-ID` wird als Ausnahme gesetzt bzw. abgesagt,
   `EXDATE`/`RDATE` werden übernommen.
@@ -61,6 +82,24 @@ ins Repository** – sie stehen in `.gitignore`.
 Hinweis zur Google-API: Im Feld `recurrence` muss `RRULE:` vorangestellt sein, `UNTIL` als
 `…T000000Z`. Ein Kalender mit sehr vielen Terminen lässt sich oft erst nach mehreren DELETE-Aufrufen
 löschen (HTTP 503, aber jeder Versuch entfernt einige tausend Termine).
+
+## Dateien
+
+| Datei | Inhalt |
+|---|---|
+| `Einstieg.cs` | Start: Oberfläche oder Abgleich |
+| `Program.cs` | ICS-Parser und Abgleich |
+| `GoogleKonto.cs` | Google-Anmeldung (OAuth Loopback + PKCE), Token erneuern, Kalenderliste, Kalender anlegen |
+| `Fenster.cs` | Oberfläche |
+| `icon/` | Programmsymbol (16–256 px, jede Größe eigens gezeichnet), erzeugt mit `python icon/erzeuge-icon.py` (Pillow) |
+
+## Bauen
+
+```
+dotnet publish -c Release -o dist
+```
+
+`RollForward=Major` ist gesetzt, die EXE läuft auch mit neueren .NET-Laufzeiten (Windows-Desktop-Laufzeit nötig).
 
 ## Lizenz
 

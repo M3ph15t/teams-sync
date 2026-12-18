@@ -1,25 +1,31 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <!-- WinExe: Doppelklick öffnet die Oberfläche ohne Konsolenfenster.
+         Aufgabe/Kommandozeile (Schalter sync, trocken) hängen sich an die Konsole des Aufrufers. -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
     <!-- Server hat nur .NET 9/10: auf die neueste vorhandene Hauptversion ausweichen -->
     <RollForward>Major</RollForward>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>teams-sync</AssemblyName>
     <RootNamespace>TeamsSync</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.1</Version>
+    <ApplicationIcon>icon\teams-sync.ico</ApplicationIcon>
     <Product>Teams-Sync (ICS nach Google-Kalender)</Product>
-    <Authors>teams-sync</Authors>
+    <Authors>M3ph15t</Authors>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <InvariantGlobalization>false</InvariantGlobalization>
     <SatelliteResourceLanguages>de</SatelliteResourceLanguages>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- Keine Pfade des Bau-Rechners in EXE/PDB einbetten -->
     <PathMap>$(MSBuildProjectDirectory)=/_/</PathMap>
     <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
   </PropertyGroup>
 
 </Project>

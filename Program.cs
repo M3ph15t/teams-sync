@@ -14,6 +14,9 @@
 //  * VALARM-Unterblöcke überschreiben keine Termin-Felder mehr.
 //  * Löschschutz bei leerem oder stark geschrumpftem Feed, Sperre gegen Doppelstart,
 //    Log-Rotation ab 5 MB, Trockenlauf (--trocken) ohne Schreibzugriff.
+//  * Ab 1.1: Löschen nur von Terminen, die die Synchronisierung selbst angelegt hat
+//    (tsHash vorhanden) – eigene Termine im Zielkalender bleiben (außer --aufraeumen).
+//    Oberfläche (Fenster.cs) und Google-Anmeldung (GoogleKonto.cs), Einstieg in Einstieg.cs.
 
 using System.Globalization;
 using System.Net;
@@ -148,6 +151,22 @@ sealed class Zonen
 
 sealed class Config
 {
+    public static Config AusJson(JsonObject j)
+    {
+        var c = new Config();
+        string S(string k, string d) => j[k] is JsonValue v && v.TryGetValue<string>(out var x) ? x : d;
+        int I(string k, int d) => j[k] is JsonValue v && v.TryGetValue<int>(out var x) ? x : d;
+        c.IcsUrl = S("icsUrl", "");
+        c.KalenderId = S("kalenderId", "");
+        c.Zeitzone = S("zeitzone", c.Zeitzone);
+        c.Token = S("token", c.Token);
+        c.ClientSecret = S("clientSecret", c.ClientSecret);
+        c.Log = S("log", c.Log);
+        c.LoeschSchutzProzent = I("loeschSchutzProzent", c.LoeschSchutzProzent);
+        c.PauseMs = I("pauseMs", c.PauseMs);
+        return c;
+    }
+
     public string IcsUrl = "";
     public string KalenderId = "";
     public string Zeitzone = "Europe/Berlin";
@@ -160,7 +179,7 @@ sealed class Config
 
 sealed class FatalException(string m) : Exception(m);
 
-static class Program
+static class Sync
 {
     static readonly HttpClient Http = new(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.All })
     { Timeout = TimeSpan.FromSeconds(120) };
@@ -172,58 +191,59 @@ static class Program
     static Zonen zonen = null!;
     static Config cfg = null!;
     static string basisUrl = "";
+    static Action<string>? ausgabe;
 
     static void Log(string m)
     {
         var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {m}";
-        Console.WriteLine(line);
+        if (ausgabe != null) ausgabe(line); else Console.WriteLine(line);
         if (trocken || logPath == "") return;
         try { File.AppendAllText(logPath, line + Environment.NewLine, new UTF8Encoding(false)); } catch { }
     }
 
-    static int Main(string[] args)
+    public const string Hilfe = """
+        teams-sync.exe – ICS-Feed (Outlook/Teams) in einen Google-Kalender spiegeln
+
+          teams-sync.exe                     Oberfläche (bei Aufruf durch SYSTEM/Aufgabe: Abgleich)
+          teams-sync.exe --gui               Oberfläche erzwingen
+          teams-sync.exe --sync              Abgleich ohne Oberfläche
+          teams-sync.exe [--ordner <Pfad>] [--trocken] [--aufraeumen]
+
+          --ordner      Ordner mit teams-sync.json, Token und Log (Standard: Ordner der exe)
+          --trocken     nur lesen und anzeigen, was geändert würde (kein Schreiben, kein Log)
+          --aufraeumen  Löschschutz aus: alles im Zielkalender löschen, was nicht im Feed steht
+                        (auch Termine, die nicht von der Synchronisierung stammen)
+
+        teams-sync.json:
+          { "icsUrl": "...", "kalenderId": "...@group.calendar.google.com",
+            "zeitzone": "Europe/Berlin", "token": "token.json",
+            "clientSecret": "client_secret.json", "log": "sync.log",
+            "loeschSchutzProzent": 50, "pauseMs": 150 }
+        Exit-Code: 0 = ok, 1 = Einzelfehler, 2 = Abbruch, 3 = läuft schon.
+        """;
+
+    /// Ein Abgleich. vorgabe: Einstellungen aus der Oberfläche statt teams-sync.json,
+    /// zeile: Ausgabeziel statt Konsole (Log-Datei wird trotzdem geschrieben, außer trocken).
+    public static int Ausfuehren(string ordner, bool trockenlauf, bool aufraeumenModus,
+                                 Config? vorgabe = null, Action<string>? zeile = null)
     {
-        Console.OutputEncoding = Encoding.UTF8;
-        string ordner = AppContext.BaseDirectory;
-        for (int i = 0; i < args.Length; i++)
-        {
-            switch (args[i].ToLowerInvariant())
-            {
-                case "--ordner": ordner = args[++i]; break;
-                case "--trocken": trocken = true; break;
-                case "--aufraeumen": aufraeumen = true; break;
-                case "--hilfe": case "-h": case "/?": case "--help":
-                    Console.WriteLine("""
-                        teams-sync.exe – ICS-Feed (Outlook/Teams) in einen Google-Kalender spiegeln
-
-                          teams-sync.exe [--ordner <Pfad>] [--trocken] [--aufraeumen]
-
-                          --ordner      Ordner mit teams-sync.json, Token und Log (Standard: Ordner der exe)
-                          --trocken     nur lesen und anzeigen, was geändert würde (kein Schreiben, kein Log)
-                          --aufraeumen  Löschschutz aus: alles im Zielkalender löschen, was nicht im Feed steht
-
-                        teams-sync.json:
-                          { "icsUrl": "...", "kalenderId": "...@group.calendar.google.com",
-                            "zeitzone": "Europe/Berlin", "token": "token.json",
-                            "clientSecret": "client_secret.json", "log": "sync.log",
-                            "loeschSchutzProzent": 50, "pauseMs": 150 }
-                        Exit-Code: 0 = ok, 1 = Einzelfehler, 2 = Abbruch, 3 = läuft schon.
-                        """);
-                    return 0;
-                default:
-                    Console.Error.WriteLine($"Unbekanntes Argument: {args[i]} (siehe --hilfe)");
-                    return 2;
-            }
-        }
+        trocken = trockenlauf; aufraeumen = aufraeumenModus; kontingentErschoepft = false;
+        accessToken = ""; logPath = ""; ausgabe = zeile;
 
         using var mutex = new Mutex(false, @"Global\TeamsSyncHermes");
         bool haveLock;
         try { haveLock = mutex.WaitOne(0); } catch (AbandonedMutexException) { haveLock = true; }
-        if (!haveLock) { Console.Error.WriteLine("teams-sync läuft bereits – beendet."); return 3; }
+        if (!haveLock)
+        {
+            if (zeile != null) zeile("teams-sync läuft bereits (z. B. die geplante Aufgabe) – später erneut versuchen.");
+            else Console.Error.WriteLine("teams-sync läuft bereits – beendet.");
+            return 3;
+        }
 
         try
         {
-            cfg = LadeConfig(ordner);
+            cfg = vorgabe ?? LadeConfig(ordner);
+            if (cfg.IcsUrl == "" || cfg.KalenderId == "") throw new FatalException("icsUrl und kalenderId müssen gesetzt sein");
             logPath = Pfad(ordner, cfg.Log);
             RotiereLog();
             zonen = new Zonen(cfg.Zeitzone, Log);
@@ -236,26 +256,16 @@ static class Program
             Log("ABBRUCH: " + (ex is FatalException ? ex.Message : ex.ToString()));
             return 2;
         }
-        finally { if (haveLock) mutex.ReleaseMutex(); }
+        finally { if (haveLock) mutex.ReleaseMutex(); ausgabe = null; }
     }
 
-    static string Pfad(string ordner, string p) => Path.IsPathRooted(p) ? p : Path.Combine(ordner, p);
+    public static string Pfad(string ordner, string p) => Path.IsPathRooted(p) ? p : Path.Combine(ordner, p);
 
     static Config LadeConfig(string ordner)
     {
         var f = Path.Combine(ordner, "teams-sync.json");
         if (!File.Exists(f)) throw new FatalException($"Konfiguration fehlt: {f} (siehe --hilfe)");
-        var j = JsonNode.Parse(File.ReadAllText(f))!.AsObject();
-        var c = new Config();
-        string S(string k, string d) => j[k]?.GetValue<string>() ?? d;
-        c.IcsUrl = S("icsUrl", "");
-        c.KalenderId = S("kalenderId", "");
-        c.Zeitzone = S("zeitzone", c.Zeitzone);
-        c.Token = S("token", c.Token);
-        c.ClientSecret = S("clientSecret", c.ClientSecret);
-        c.Log = S("log", c.Log);
-        c.LoeschSchutzProzent = j["loeschSchutzProzent"]?.GetValue<int>() ?? c.LoeschSchutzProzent;
-        c.PauseMs = j["pauseMs"]?.GetValue<int>() ?? c.PauseMs;
+        var c = Config.AusJson(JsonNode.Parse(File.ReadAllText(f))!.AsObject());
         if (c.IcsUrl == "" || c.KalenderId == "") throw new FatalException("icsUrl und kalenderId müssen in teams-sync.json stehen");
         return c;
     }
@@ -271,46 +281,8 @@ static class Program
     }
 
     // ---------------- OAuth ----------------
-    static async Task HoleToken(string ordner)
-    {
-        var tokPath = Pfad(ordner, cfg.Token);
-        if (!File.Exists(tokPath)) throw new FatalException($"Token fehlt: {tokPath}");
-        var tok = JsonNode.Parse(File.ReadAllText(tokPath))!;
-        string? refresh = tok["refresh_token"]?.GetValue<string>();
-        string? cid = tok["client_id"]?.GetValue<string>();
-        string? csec = tok["client_secret"]?.GetValue<string>();
-        string tokenUri = tok["token_uri"]?.GetValue<string>() ?? "https://oauth2.googleapis.com/token";
-        if (cid == null || csec == null)
-        {
-            var sp = Pfad(ordner, cfg.ClientSecret);
-            if (!File.Exists(sp)) throw new FatalException($"Client-Secret fehlt: {sp}");
-            var s = JsonNode.Parse(File.ReadAllText(sp))!;
-            var inst = s["installed"] ?? s["web"] ?? s;
-            cid = inst["client_id"]?.GetValue<string>();
-            csec = inst["client_secret"]?.GetValue<string>();
-        }
-        if (refresh == null || cid == null || csec == null) throw new FatalException("refresh_token/client_id/client_secret unvollständig");
-
-        for (int versuch = 0; ; versuch++)
-        {
-            try
-            {
-                using var res = await Http.PostAsync(tokenUri, new FormUrlEncodedContent(new Dictionary<string, string>
-                {
-                    ["grant_type"] = "refresh_token", ["refresh_token"] = refresh, ["client_id"] = cid, ["client_secret"] = csec
-                }));
-                var txt = await res.Content.ReadAsStringAsync();
-                if (!res.IsSuccessStatusCode)
-                {
-                    if ((int)res.StatusCode >= 500 && versuch < 3) { await Task.Delay(5000 * (versuch + 1)); continue; }
-                    throw new FatalException($"Token-Erneuerung HTTP {(int)res.StatusCode}: {Kurz(txt)}");
-                }
-                accessToken = JsonNode.Parse(txt)!["access_token"]!.GetValue<string>();
-                return;
-            }
-            catch (HttpRequestException ex) when (versuch < 3) { Log($"Token: Netzfehler ({ex.Message}), neuer Versuch"); await Task.Delay(5000 * (versuch + 1)); }
-        }
-    }
+    static async Task HoleToken(string ordner) =>
+        accessToken = await GoogleKonto.AccessToken(Pfad(ordner, cfg.Token), Pfad(ordner, cfg.ClientSecret), Log);
 
     // ---------------- HTTP mit Wiederholung ----------------
     static async Task<(int Status, string Body)> Api(HttpMethod m, string url, JsonNode? body = null)
@@ -350,11 +322,13 @@ static class Program
         }
     }
 
-    static string Kurz(string s)
+    internal static string Kurz(string s)
     {
         try
         {
-            var msg = JsonNode.Parse(s)?["error"]?["message"]?.GetValue<string>();
+            var j = JsonNode.Parse(s);
+            if (j?["error_description"] is JsonValue d) return $"{j["error"]}: {d}";
+            var msg = j?["error"]?["message"]?.GetValue<string>();
             if (msg != null) return msg;
         }
         catch { }
@@ -649,9 +623,13 @@ static class Program
             if (rr != null) ausn++; else err++;
         }
 
-        // Löschen: Termine, die nicht mehr im Feed stehen, und Duplikate
-        var weg = gMaster.Where(kv => !master.ContainsKey(kv.Key)).SelectMany(kv => kv.Value).Where(Aktiv).ToList();
-        weg.AddRange(duplikate);
+        // Löschen: Termine, die nicht mehr im Feed stehen, und Duplikate – aber nur solche,
+        // die diese Synchronisierung angelegt hat (tsHash). Eigene Termine bleiben, außer --aufraeumen.
+        var kandidaten = gMaster.Where(kv => !master.ContainsKey(kv.Key)).SelectMany(kv => kv.Value).Where(Aktiv).ToList();
+        kandidaten.AddRange(duplikate);
+        var weg = kandidaten.Where(it => aufraeumen || HashVon(it) != null).ToList();
+        if (kandidaten.Count > weg.Count)
+            Log($"{kandidaten.Count - weg.Count} Termine ohne Sync-Kennung im Zielkalender bleiben unangetastet");
         int grenze = gAktiv * cfg.LoeschSchutzProzent / 100;
         if (weg.Count > 0 && master.Count == 0)
         {
