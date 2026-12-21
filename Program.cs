@@ -284,6 +284,8 @@ static class Sync
         bzw. für ganztägige Termine erinnerungGanztagMinuten: Zahl oder Liste (Minuten vor Beginn),
         [] = keine Erinnerung, Schlüssel weglassen = Standard des Google-Kalenders.
         Outlook/Exchange veröffentlicht Kalender ohne VALARM – dort zählt nur die Vorgabe.
+        Oberfläche (ab 1.3): „Vor Termin benachrichtigen“ setzt erinnerungMinuten (0–999,
+        aus = []); ganztägige Termine und Listen nur in teams-sync.json.
 
         Exit-Code: 0 = ok, 1 = Einzelfehler, 2 = Abbruch, 3 = läuft schon.
         """;

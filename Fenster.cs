@@ -1,4 +1,4 @@
-// Oberfläche: Quelle (ICS-Feed), Google-Anmeldung, Zielkalender, Zeitzone, geplante Aufgabe,
+// Oberfläche: Quelle (ICS-Feed), Google-Anmeldung, Zielkalender, Zeitzone, Erinnerung, geplante Aufgabe,
 // Trockenlauf und Abgleich. Schreibt teams-sync.json im Arbeitsordner (unbekannte Schlüssel bleiben).
 
 using System.Diagnostics;
@@ -24,6 +24,17 @@ sealed class Fenster : Form
     readonly Label lblKalender = Hinweis();
     readonly TextBox txtZone = new() { Width = 220, Anchor = AnchorStyles.Left };
     readonly Label lblAufgabe = Hinweis(schwarz: true);
+    readonly CheckBox chkErinnerung = new()
+    {
+        Text = "Vor Termin benachrichtigen", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 5, 10, 3)
+    };
+    readonly TextBox txtErinnerung = new() { Width = 46, MaxLength = 3, TextAlign = HorizontalAlignment.Right, Anchor = AnchorStyles.Left };
+    readonly Label lblErinnerungEinheit = new() { Text = "Minuten vorher", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 6, 3, 3) };
+    readonly Label lblErinnerung = Hinweis();
+    // Stand aus teams-sync.json – erinnerungMinuten wird nur geschrieben, wenn im Fenster etwas anders ist
+    // (so bleiben z. B. mehrere Werte aus der Datei erhalten, solange niemand das Feld anfasst).
+    bool geladenAktiv;
+    string geladenMinuten = "";
     readonly TextBox txtLog = new()
     {
         Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
@@ -100,6 +111,14 @@ sealed class Fenster : Form
         Zeile("Zielkalender", cboKalender, btnKalLaden, btnKalNeu);
         Zeile("", lblKalender);
         Zeile("Zeitzone", txtZone);
+        var erinnerung = new FlowLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false,
+            Margin = Padding.Empty, Anchor = AnchorStyles.Left
+        };
+        erinnerung.Controls.AddRange(new Control[] { chkErinnerung, txtErinnerung, lblErinnerungEinheit });
+        Zeile("Erinnerung", erinnerung);
+        Zeile("", lblErinnerung);
         Zeile("Automatik", lblAufgabe, btnAufgabe);
 
         var aktionen = new FlowLayoutPanel
@@ -123,6 +142,8 @@ sealed class Fenster : Form
         tip.SetToolTip(btnClient, "client_secret.json (OAuth-Client „Desktop-App“) aus der Google Cloud Console übernehmen");
         tip.SetToolTip(btnTrocken, "Nur lesen: zeigt, was angelegt, geändert und gelöscht würde – mit den Werten im Fenster, ohne zu speichern");
         tip.SetToolTip(btnSync, "Speichert die Einstellungen und gleicht sofort ab");
+        tip.SetToolTip(chkErinnerung, "Aus: Termine ohne Erinnerung im Feed bekommen in Google keine Benachrichtigung");
+        tip.SetToolTip(txtErinnerung, "Minuten vor Beginn, 0 bis 999 (0 = bei Beginn)");
         tip.SetToolTip(btnAufgabe, "Geplante Aufgabe „Teams-Sync“ anlegen oder ersetzen (läuft als SYSTEM, braucht Adminrechte)");
 
         btnPruefen.Click += async (_, _) => await Schritt(FeedPruefen);
@@ -135,6 +156,14 @@ sealed class Fenster : Form
         btnTrocken.Click += async (_, _) => await Abgleich(true);
         btnSync.Click += async (_, _) => await Abgleich(false);
         cboKalender.SelectedIndexChanged += (_, _) => KalenderHinweis();
+        chkErinnerung.CheckedChanged += (_, _) =>
+        {
+            txtErinnerung.Visible = lblErinnerungEinheit.Visible = chkErinnerung.Checked;
+            if (chkErinnerung.Checked && txtErinnerung.Text.Trim() == "") txtErinnerung.Text = "15";
+            ErinnerungHinweis();
+        };
+        txtErinnerung.KeyPress += (_, e) => { if (!char.IsControl(e.KeyChar) && !char.IsAsciiDigit(e.KeyChar)) e.Handled = true; };
+        txtErinnerung.TextChanged += (_, _) => ErinnerungHinweis();
         Shown += async (_, _) => await Starten();
         FormClosing += (_, e) =>
         {
@@ -187,6 +216,7 @@ sealed class Fenster : Form
         txtUrl.Text = Str("icsUrl", "");
         txtZone.Text = Str("zeitzone", "Europe/Berlin");
         gespeicherteKalenderId = Str("kalenderId", "");
+        ErinnerungLaden();
         KalenderListe(new List<KalenderEintrag>(), gespeicherteKalenderId);
         lblFeed.Text = txtUrl.Text == "" ? "ICS-Adresse eintragen und „Prüfen“ drücken." : "„Prüfen“ lädt den Feed und zählt die Termine.";
         LogEnde();
@@ -244,6 +274,71 @@ sealed class Fenster : Form
         var name = text.Split('\n').Select(z => z.TrimEnd('\r')).FirstOrDefault(z => z.StartsWith("X-WR-CALNAME:"))?[13..];
         lblFeed.Text = $"OK{(name != null ? $" – „{Ics.Unescape(name)}“" : "")}: {alle.Count - ausnahmen} Termine (davon {serien} Serien), {ausnahmen} geänderte Einzeltermine.";
         Log("Feed geprüft: " + lblFeed.Text);
+    }
+
+    // ---------------- Erinnerung ----------------
+    List<int>? dateiMinuten, dateiGanztag;
+    string? dateiFehler;
+
+    void ErinnerungLaden()
+    {
+        dateiFehler = null;
+        try
+        {
+            var c = Config.AusJson(konfig);
+            dateiMinuten = c.ErinnerungMinuten;
+            dateiGanztag = c.ErinnerungGanztagMinuten;
+        }
+        catch (FatalException ex) { dateiMinuten = dateiGanztag = null; dateiFehler = ex.Message; }
+        // Einzelwert 0–999 lässt sich im Feld zeigen; Liste oder größere Zahl: erstes Element zeigen, Hinweis ausgeben
+        geladenAktiv = dateiMinuten is { Count: > 0 };
+        geladenMinuten = geladenAktiv && dateiMinuten![0] <= 999 ? dateiMinuten[0].ToString() : "";
+        txtErinnerung.Text = geladenAktiv ? geladenMinuten : "15";
+        chkErinnerung.Checked = geladenAktiv;
+        txtErinnerung.Visible = lblErinnerungEinheit.Visible = geladenAktiv;
+        ErinnerungHinweis();
+    }
+
+    bool ErinnerungGeaendert =>
+        chkErinnerung.Checked != geladenAktiv || (chkErinnerung.Checked && txtErinnerung.Text.Trim() != geladenMinuten);
+
+    /// Minuten aus dem Feld; null, wenn die Eingabe nicht passt.
+    int? ErinnerungEingabe() =>
+        int.TryParse(txtErinnerung.Text.Trim(), System.Globalization.NumberStyles.None, null, out var n) && n is >= 0 and <= 999 ? n : null;
+
+    void ErinnerungHinweis()
+    {
+        static string Liste(List<int> l) => string.Join(", ", l) + " Min";
+        string text;
+        bool rot = false;
+        if (chkErinnerung.Checked && ErinnerungGeaendert && ErinnerungEingabe() == null)
+        {
+            text = "Bitte eine Zahl von 0 bis 999 eintragen (0 = bei Beginn).";
+            rot = true;
+        }
+        else if (!ErinnerungGeaendert && dateiFehler != null)
+        {
+            text = "teams-sync.json: " + dateiFehler;
+            rot = true;
+        }
+        else if (!ErinnerungGeaendert && dateiMinuten is { Count: > 0 } dm && (dm.Count > 1 || dm[0] > 999))
+            text = $"In teams-sync.json stehen {Liste(dm)} – das bleibt so, solange du hier nichts änderst.";
+        else if (!chkErinnerung.Checked)
+            text = !ErinnerungGeaendert && dateiMinuten == null
+                ? "Bisher keine Vorgabe: Es gilt die Standard-Benachrichtigung des Google-Kalenders. Beim nächsten Speichern ohne Haken bleibt das so."
+                : "Termine mit Uhrzeit bekommen in Google keine Benachrichtigung.";
+        else
+        {
+            var n = ErinnerungEingabe();
+            text = n == 0 ? "Benachrichtigung bei Beginn der Termine mit Uhrzeit." : $"Benachrichtigung {n} Minuten vor Beginn der Termine mit Uhrzeit.";
+        }
+        if (!rot)
+        {
+            text += " Ganztägige Termine: " + (dateiGanztag == null ? "Standard des Google-Kalenders" : dateiGanztag.Count == 0 ? "keine Benachrichtigung" : Liste(dateiGanztag)) + ".";
+            if (ErinnerungGeaendert) text += "\nGeändert, noch nicht gespeichert – der nächste Abgleich schreibt die betroffenen Termine einmal neu.";
+        }
+        lblErinnerung.ForeColor = rot ? Color.Firebrick : SystemColors.GrayText;
+        lblErinnerung.Text = text;
     }
 
     // ---------------- Google ----------------
@@ -399,6 +494,12 @@ sealed class Fenster : Form
         if (c.KalenderId == "") throw new FatalException("Bitte einen Zielkalender wählen.");
         if (!TimeZoneInfo.TryFindSystemTimeZoneById(c.Zeitzone, out _))
             throw new FatalException($"Unbekannte Zeitzone „{c.Zeitzone}“ – z. B. Europe/Berlin.");
+        if (ErinnerungGeaendert)
+        {
+            if (!chkErinnerung.Checked) c.ErinnerungMinuten = new List<int>();
+            else if (ErinnerungEingabe() is int n) c.ErinnerungMinuten = new List<int> { n };
+            else throw new FatalException("Erinnerung: bitte die Minuten vor dem Termin als Zahl von 0 bis 999 eintragen.");
+        }
         return c;
     }
 
@@ -419,6 +520,8 @@ sealed class Fenster : Form
         konfig["icsUrl"] = c.IcsUrl;
         konfig["kalenderId"] = c.KalenderId;
         konfig["zeitzone"] = c.Zeitzone;
+        if (ErinnerungGeaendert)
+            konfig["erinnerungMinuten"] = c.ErinnerungMinuten is [var m] ? JsonValue.Create(m) : new JsonArray();
         foreach (var (k, v) in new (string, JsonNode)[] {
                      ("token", "token.json"), ("clientSecret", "client_secret.json"), ("log", "sync.log"),
                      ("loeschSchutzProzent", 50), ("pauseMs", 150) })
@@ -432,6 +535,7 @@ sealed class Fenster : Form
         catch (Exception ex) { Fehler(ex); return false; }
         gespeicherteKalenderId = c.KalenderId;
         KalenderHinweis();
+        ErinnerungLaden();
         Log($"Gespeichert: {konfigPfad}");
         return true;
     }

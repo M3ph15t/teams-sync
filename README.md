@@ -19,6 +19,10 @@ Doppelklick auf `teams-sync.exe` öffnet das Fenster. Arbeitsordner ist der Ordn
   einen an. Hauptkalender und Kalenderwechsel nur nach Rückfrage.
 - **Automatik:** zeigt den Zustand der geplanten Aufgabe „Teams-Sync“; „Einrichten …“ legt sie per
   `schtasks` an (als SYSTEM, Intervall wählbar, fragt nach Adminrechten).
+- **Erinnerung:** „Vor Termin benachrichtigen“ an = Benachrichtigung so viele Minuten vor Beginn wie im
+  Feld steht (0–999, nur Ziffern, 0 = bei Beginn), aus = keine Erinnerung. Gilt für Termine mit Uhrzeit
+  ohne Erinnerung im Feed (`erinnerungMinuten`); ganztägige Termine und Listen mehrerer Zeiten nur in
+  `teams-sync.json` – stehen dort mehrere Werte, bleiben sie erhalten, solange das Feld unverändert bleibt.
 - **Trockenlauf** mit den Werten im Fenster, ohne zu speichern; **Jetzt synchronisieren** speichert vorher.
 - `teams-sync.json` wird ersetzt statt neu geschrieben: unbekannte Schlüssel bleiben erhalten, die
   Vorversion liegt danach als `.alt` daneben.
@@ -94,6 +98,7 @@ Erinnerung; Google nahm den Standard des Zielkalenders, und der ist bei neu ange
 - Termine ohne `VALARM` bekommen `erinnerungMinuten` bzw. `erinnerungGanztagMinuten`, z. B.
   `"erinnerungMinuten": 15` (wie Outlooks Voreinstellung) und `"erinnerungGanztagMinuten": []`.
 - Ohne diese Schlüssel verhält sich 1.2 wie 1.1: kein Neuschreiben, Standard des Google-Kalenders.
+- Ab 1.3 lässt sich `erinnerungMinuten` auch in der Oberfläche setzen („Vor Termin benachrichtigen“).
 - Die Erinnerung zählt zum Fingerabdruck: Nach einer Änderung der Vorgabe schreibt der nächste Lauf
   einmalig alle betroffenen Termine neu.
 
