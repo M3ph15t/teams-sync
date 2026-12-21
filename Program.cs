@@ -17,6 +17,9 @@
 //  * Ab 1.1: Löschen nur von Terminen, die die Synchronisierung selbst angelegt hat
 //    (tsHash vorhanden) – eigene Termine im Zielkalender bleiben (außer --aufraeumen).
 //    Oberfläche (Fenster.cs) und Google-Anmeldung (GoogleKonto.cs), Einstieg in Einstieg.cs.
+//  * Ab 1.2: Erinnerungen. VALARM aus dem Feed wird übernommen; Termine ohne VALARM bekommen die
+//    Vorgabe aus teams-sync.json (erinnerungMinuten / erinnerungGanztagMinuten). Der von Outlook
+//    veröffentlichte Kalender enthält keine VALARM-Blöcke – dort hilft nur die Vorgabe.
 
 using System.Globalization;
 using System.Net;
@@ -34,6 +37,8 @@ record Prop(string Name, string Params, string Value);
 sealed class VEvent
 {
     public readonly List<Prop> Props = new();
+    /// VALARM-Blöcke des Termins, je Block seine Eigenschaften (ACTION, TRIGGER, …).
+    public readonly List<List<Prop>> Alarme = new();
     public Prop? Get(string n) => Props.FirstOrDefault(p => p.Name == n);
     public string Val(string n) => Get(n)?.Value ?? "";
     public IEnumerable<Prop> All(string n) => Props.Where(p => p.Name == n);
@@ -55,15 +60,31 @@ static class Ics
         }
         var list = new List<VEvent>();
         VEvent? cur = null;
+        List<Prop>? alarm = null;
         int nested = 0;
         foreach (var l in lines)
         {
-            if (l == "BEGIN:VEVENT") { cur = new VEvent(); nested = 0; continue; }
+            if (l == "BEGIN:VEVENT") { cur = new VEvent(); nested = 0; alarm = null; continue; }
             if (cur == null) continue;
             if (l == "END:VEVENT") { if (cur.Uid != "") list.Add(cur); cur = null; continue; }
-            if (l.StartsWith("BEGIN:", StringComparison.Ordinal)) { nested++; continue; }
-            if (l.StartsWith("END:", StringComparison.Ordinal)) { if (nested > 0) nested--; continue; }
-            if (nested > 0) continue; // z. B. VALARM
+            if (l.StartsWith("BEGIN:", StringComparison.Ordinal))
+            {
+                nested++;
+                if (nested == 1 && l.Equals("BEGIN:VALARM", StringComparison.OrdinalIgnoreCase)) alarm = new();
+                continue;
+            }
+            if (l.StartsWith("END:", StringComparison.Ordinal))
+            {
+                if (nested > 0) nested--;
+                if (nested == 0 && alarm != null) { cur.Alarme.Add(alarm); alarm = null; }
+                continue;
+            }
+            // Unterblöcke überschreiben keine Termin-Felder; VALARM-Felder werden getrennt gesammelt.
+            if (nested > 0)
+            {
+                if (nested == 1 && alarm != null && ParseLine(l) is { } ap) alarm.Add(ap);
+                continue;
+            }
             var p = ParseLine(l);
             if (p != null) cur.Props.Add(p);
         }
@@ -106,6 +127,20 @@ static class Ics
             else sb.Append(c);
         }
         if (sb.Length > 0) yield return sb.ToString();
+    }
+
+    static readonly Regex DauerMuster = new(
+        @"^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// RFC-5545-Dauer (z. B. -PT15M, P1W, -P1DT2H) → TimeSpan; null, wenn nicht lesbar.
+    public static TimeSpan? Dauer(string v)
+    {
+        var m = DauerMuster.Match(v.Trim());
+        if (!m.Success || !Enumerable.Range(2, 5).Any(i => m.Groups[i].Success)) return null;
+        int G(int i) => m.Groups[i].Success ? int.Parse(m.Groups[i].Value, CultureInfo.InvariantCulture) : 0;
+        var t = new TimeSpan(G(2) * 7 + G(3), G(4), G(5), G(6));
+        return m.Groups[1].Value == "-" ? -t : t;
     }
 
     public static string Unescape(string v)
@@ -164,7 +199,24 @@ sealed class Config
         c.Log = S("log", c.Log);
         c.LoeschSchutzProzent = I("loeschSchutzProzent", c.LoeschSchutzProzent);
         c.PauseMs = I("pauseMs", c.PauseMs);
+        c.ErinnerungMinuten = Minuten(j["erinnerungMinuten"], "erinnerungMinuten");
+        c.ErinnerungGanztagMinuten = Minuten(j["erinnerungGanztagMinuten"], "erinnerungGanztagMinuten");
+        if (j["erinnerungenAusFeed"] is JsonValue af && af.TryGetValue<bool>(out var b)) c.ErinnerungenAusFeed = b;
         return c;
+    }
+
+    /// Zahl oder Liste von Zahlen (Minuten vor Beginn). Fehlt der Schlüssel oder ist er null → null.
+    static List<int>? Minuten(JsonNode? n, string name)
+    {
+        if (n == null) return null;
+        var werte = n is JsonArray a ? a.ToList() : new List<JsonNode?> { n };
+        var r = new List<int>();
+        foreach (var w in werte)
+        {
+            if (w is JsonValue v && v.TryGetValue<int>(out var x) && x is >= 0 and <= 40320) r.Add(x);
+            else throw new FatalException($"{name}: nur ganze Minuten von 0 bis 40320 (4 Wochen), als Zahl oder Liste");
+        }
+        return r.Distinct().OrderBy(x => x).ToList();
     }
 
     public string IcsUrl = "";
@@ -175,6 +227,12 @@ sealed class Config
     public string Log = "sync.log";
     public int LoeschSchutzProzent = 50;
     public int PauseMs = 150;
+    /// Erinnerungen (Minuten vor Beginn) für Termine ohne VALARM im Feed. null = Standard des
+    /// Google-Kalenders, leere Liste = ausdrücklich keine Erinnerung.
+    public List<int>? ErinnerungMinuten;
+    public List<int>? ErinnerungGanztagMinuten;
+    /// VALARM-Blöcke aus dem Feed als Erinnerung übernehmen.
+    public bool ErinnerungenAusFeed = true;
 }
 
 sealed class FatalException(string m) : Exception(m);
@@ -218,7 +276,15 @@ static class Sync
           { "icsUrl": "...", "kalenderId": "...@group.calendar.google.com",
             "zeitzone": "Europe/Berlin", "token": "token.json",
             "clientSecret": "client_secret.json", "log": "sync.log",
-            "loeschSchutzProzent": 50, "pauseMs": 150 }
+            "loeschSchutzProzent": 50, "pauseMs": 150,
+            "erinnerungMinuten": 15, "erinnerungGanztagMinuten": [], "erinnerungenAusFeed": true }
+
+        Erinnerungen: VALARM-Blöcke im Feed werden übernommen (Hinweis, Ton → Benachrichtigung,
+        E-Mail → E-Mail; höchstens 5, nichts nach Beginn). Ohne VALARM gilt erinnerungMinuten
+        bzw. für ganztägige Termine erinnerungGanztagMinuten: Zahl oder Liste (Minuten vor Beginn),
+        [] = keine Erinnerung, Schlüssel weglassen = Standard des Google-Kalenders.
+        Outlook/Exchange veröffentlicht Kalender ohne VALARM – dort zählt nur die Vorgabe.
+
         Exit-Code: 0 = ok, 1 = Einzelfehler, 2 = Abbruch, 3 = läuft schon.
         """;
 
@@ -363,7 +429,7 @@ static class Sync
             : new JsonObject { ["dateTime"] = iso, ["timeZone"] = t.Tz };
     }
 
-    static (JsonObject Start, JsonObject End)? StartEnde(VEvent e)
+    static ((DateTime Dt, bool IsDate, bool Utc, string Tz) S, (DateTime Dt, bool IsDate, bool Utc, string Tz) E)? ZeitRoh(VEvent e)
     {
         var s = ParseDt(e.Get("DTSTART"));
         if (s == null) return null;
@@ -373,10 +439,75 @@ static class Sync
             var st = s.Value;
             TimeSpan dauer = st.IsDate ? TimeSpan.FromDays(1) : TimeSpan.Zero;
             var dur = e.Val("DURATION");
-            if (dur != "") { try { dauer = XmlConvert.ToTimeSpan(dur.Replace("W", "D")); } catch { } }
+            if (dur != "" && Ics.Dauer(dur) is { } d) dauer = d;
             en = (st.Dt + dauer, st.IsDate, st.Utc, st.Tz);
         }
-        return (GZeit(s.Value), GZeit(en.Value));
+        return (s.Value, en.Value);
+    }
+
+    static (JsonObject Start, JsonObject End)? StartEnde(VEvent e) =>
+        ZeitRoh(e) is { } z ? (GZeit(z.S), GZeit(z.E)) : null;
+
+    static DateTime AlsUtc((DateTime Dt, bool IsDate, bool Utc, string Tz) t) =>
+        t.Utc ? t.Dt : zonen.ToUtc(t.Dt, t.IsDate ? zonen.Default : t.Tz);
+
+    // ---------------- Erinnerungen ----------------
+    const int MaxErinnerungen = 5;        // Grenze der Google-API je Termin
+    const int MaxMinuten = 40320;         // 4 Wochen, Grenze der Google-API
+
+    /// VALARM-Blöcke → (Methode, Minuten vor Beginn). Nicht Darstellbares (Erinnerung nach Beginn,
+    /// unbekannte ACTION, unlesbarer TRIGGER) fällt weg.
+    static List<(string Methode, int Minuten)> FeedErinnerungen(VEvent e)
+    {
+        var r = new List<(string, int)>();
+        if (e.Alarme.Count == 0 || ZeitRoh(e) is not { } z) return r;
+        var startUtc = AlsUtc(z.S);
+        var endeUtc = AlsUtc(z.E);
+        foreach (var a in e.Alarme)
+        {
+            var action = (a.FirstOrDefault(p => p.Name == "ACTION")?.Value ?? "").Trim().ToUpperInvariant();
+            string? methode = action switch { "DISPLAY" or "AUDIO" => "popup", "EMAIL" => "email", _ => null };
+            var trig = a.FirstOrDefault(p => p.Name == "TRIGGER");
+            if (methode == null || trig == null) continue;
+            var wert = trig.Value.Trim();
+            double vorher;
+            if (Ics.Param(trig.Params, "VALUE").Equals("DATE-TIME", StringComparison.OrdinalIgnoreCase) ||
+                (wert.Length > 0 && char.IsDigit(wert[0])))
+            {
+                // absolute Zeit, laut RFC 5545 immer UTC
+                if (!DateTime.TryParseExact(wert.TrimEnd('Z', 'z'), "yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture,
+                                            DateTimeStyles.None, out var abs)) continue;
+                vorher = (startUtc - abs).TotalMinutes;
+            }
+            else
+            {
+                if (Ics.Dauer(wert) is not { } d) continue;
+                var bezug = Ics.Param(trig.Params, "RELATED").Equals("END", StringComparison.OrdinalIgnoreCase) ? endeUtc : startUtc;
+                vorher = (startUtc - (bezug + d)).TotalMinutes;
+            }
+            int min = (int)Math.Round(vorher);
+            if (min < 0) continue; // Google kennt keine Erinnerung nach Beginn
+            r.Add((methode, Math.Min(min, MaxMinuten)));
+        }
+        return r;
+    }
+
+    /// reminders-Feld für Google oder null (= Standard des Zielkalenders, wie bis 1.1.1).
+    static JsonObject? Erinnerungen(VEvent e)
+    {
+        var liste = cfg.ErinnerungenAusFeed ? FeedErinnerungen(e) : new();
+        if (liste.Count == 0)
+        {
+            bool ganztag = ZeitRoh(e)?.S.IsDate ?? false;
+            var vorgabe = ganztag ? cfg.ErinnerungGanztagMinuten : cfg.ErinnerungMinuten;
+            if (vorgabe == null) return null;
+            liste = vorgabe.Select(m => ("popup", m)).ToList();
+        }
+        var overrides = liste.Distinct().OrderBy(x => x.Minuten).ThenBy(x => x.Methode, StringComparer.Ordinal)
+            .Take(MaxErinnerungen)
+            .Select(x => (JsonNode?)new JsonObject { ["method"] = x.Methode, ["minutes"] = x.Minuten })
+            .ToArray();
+        return new JsonObject { ["useDefault"] = false, ["overrides"] = new JsonArray(overrides) };
     }
 
     static readonly Regex UntilDatum = new(@"UNTIL=(\d{8})(?=;|$)", RegexOptions.Compiled);
@@ -421,6 +552,8 @@ static class Sync
                         || e.Val("X-MICROSOFT-CDO-BUSYSTATUS").Equals("FREE", StringComparison.OrdinalIgnoreCase);
             b["transparency"] = frei ? "transparent" : "opaque";
             if (e.Val("CLASS").Equals("PRIVATE", StringComparison.OrdinalIgnoreCase)) b["visibility"] = "private";
+            // Ohne Feld (null) bleibt es beim Standard des Zielkalenders – Fingerabdruck wie bis 1.1.1.
+            if (Erinnerungen(e) is { } rem) b["reminders"] = rem;
         }
         b["start"] = se.Value.Start;
         b["end"] = se.Value.End;
@@ -531,6 +664,10 @@ static class Sync
         var abgesagt = master.Values.Where(e => e.IsCancelled).Select(e => e.Uid).ToList();
         foreach (var u in abgesagt) master.Remove(u);
         Log($"Hauptermine: {master.Count}, Serien-Ausnahmen: {ausnahmen.Count}, abgesagt: {abgesagt.Count}" + (ohneDtstart > 0 ? $", ohne DTSTART: {ohneDtstart}" : ""));
+        int mitAlarm = master.Values.Concat(ausnahmen).Count(e => e.Alarme.Count > 0);
+        string V(List<int>? l) => l == null ? "Kalender-Standard" : l.Count == 0 ? "keine" : string.Join("/", l) + " min";
+        Log($"Erinnerungen: VALARM im Feed bei {mitAlarm} Terminen" + (cfg.ErinnerungenAusFeed ? "" : " (ignoriert)") +
+            $", sonst Termine: {V(cfg.ErinnerungMinuten)}, ganztägig: {V(cfg.ErinnerungGanztagMinuten)}");
 
         // Vorhandene Google-Termine vollständig lesen
         var items = new List<JsonNode>();

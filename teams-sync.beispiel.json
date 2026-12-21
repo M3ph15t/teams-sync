@@ -6,5 +6,7 @@
   "clientSecret": "client_secret.json",
   "log": "sync.log",
   "loeschSchutzProzent": 50,
-  "pauseMs": 150
+  "pauseMs": 150,
+  "erinnerungMinuten": 15,
+  "erinnerungGanztagMinuten": []
 }

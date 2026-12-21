@@ -59,6 +59,9 @@ Ohne Oberfläche: `teams-sync.beispiel.json` nach `teams-sync.json` kopieren und
 | `token`, `clientSecret`, `log` | Dateinamen, relativ zum Ordner oder absolut |
 | `loeschSchutzProzent` | unter diesem Anteil (Feed gegenüber Google) wird nichts gelöscht |
 | `pauseMs` | Pause zwischen Schreibaufrufen |
+| `erinnerungMinuten` | Erinnerung für Termine ohne VALARM im Feed, Minuten vor Beginn (Zahl oder Liste, `[]` = keine, fehlt = Standard des Google-Kalenders) |
+| `erinnerungGanztagMinuten` | dasselbe für ganztägige Termine |
+| `erinnerungenAusFeed` | VALARM-Blöcke aus dem Feed übernehmen (Standard `true`) |
 
 `token.json` darf `client_id`/`client_secret` selbst enthalten, sonst wird `client_secret.json`
 gelesen (Format `installed` oder `web`). **Token, Client-Secret und `teams-sync.json` gehören nie
@@ -78,6 +81,21 @@ ins Repository** – sie stehen in `.gitignore`. Die EXE enthält selbst keine Z
 - Ratenbegrenzung (403/429/5xx): Wartezeit und bis zu sechs Wiederholungen.
 - Löschschutz: Ist der Feed leer oder deutlich kleiner als der Google-Kalender, wird nichts gelöscht.
 - Log mit Rotation ab 5 MB (`sync.log.1`).
+
+## Erinnerungen (ab 1.2)
+
+**Outlook/Exchange veröffentlicht Kalender ohne Erinnerungen** – der ICS-Link enthält keine
+`VALARM`-Blöcke, egal was in Outlook eingestellt ist. Bis 1.1 setzte teams-sync deshalb gar keine
+Erinnerung; Google nahm den Standard des Zielkalenders, und der ist bei neu angelegten Kalendern leer.
+
+- Steht ein `VALARM` im Feed (andere Quellen als Outlook), wird er übernommen: DISPLAY/AUDIO →
+  Benachrichtigung, EMAIL → E-Mail. `TRIGGER` relativ (auch `RELATED=END` und Wochen) oder absolut.
+  Erinnerungen nach Terminbeginn kann Google nicht darstellen, sie fallen weg; höchstens 5 je Termin.
+- Termine ohne `VALARM` bekommen `erinnerungMinuten` bzw. `erinnerungGanztagMinuten`, z. B.
+  `"erinnerungMinuten": 15` (wie Outlooks Voreinstellung) und `"erinnerungGanztagMinuten": []`.
+- Ohne diese Schlüssel verhält sich 1.2 wie 1.1: kein Neuschreiben, Standard des Google-Kalenders.
+- Die Erinnerung zählt zum Fingerabdruck: Nach einer Änderung der Vorgabe schreibt der nächste Lauf
+  einmalig alle betroffenen Termine neu.
 
 Hinweis zur Google-API: Im Feld `recurrence` muss `RRULE:` vorangestellt sein, `UNTIL` als
 `…T000000Z`. Ein Kalender mit sehr vielen Terminen lässt sich oft erst nach mehreren DELETE-Aufrufen
