@@ -124,6 +124,12 @@ dotnet publish -c Release -o dist
 
 `RollForward=Major` ist gesetzt, die EXE läuft auch mit neueren .NET-Laufzeiten (Windows-Desktop-Laufzeit nötig).
 
+## Weitere Doku
+
+- [CHANGELOG.md](CHANGELOG.md) – Änderungen je Version
+- [docs/entwicklung.md](docs/entwicklung.md) – Technik, Fallen, Unterschiede zum PowerShell-Vorgänger, Aktualisieren auf einem Server, Tests
+- `tests/oberflaeche-test.ps1` – Oberflächentest (ohne Google-Zugriffe)
+
 ## Lizenz
 
 MIT, siehe [LICENSE](LICENSE).
