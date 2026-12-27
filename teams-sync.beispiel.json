@@ -8,5 +8,6 @@
   "loeschSchutzProzent": 50,
   "pauseMs": 150,
   "erinnerungMinuten": 15,
-  "erinnerungGanztagMinuten": []
+  "erinnerungGanztagMinuten": [],
+  "sprache": "auto"
 }

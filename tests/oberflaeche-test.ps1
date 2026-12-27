@@ -1,11 +1,12 @@
 ﻿# Oberflächentest „Vor Termin benachrichtigen“ (ab 1.3.0)
 # Startet die EXE mit --gui in Wegwerf-Ordnern (keine Google-Zugriffe), bedient das Fenster per
 # UI Automation und prüft, was in teams-sync.json landet.
-#   powershell -ExecutionPolicy Bypass -File tests\oberflaeche-test.ps1 [-Exe dist\teams-sync.exe]
+#   powershell -ExecutionPolicy Bypass -File tests\oberflaeche-test.ps1 [-Exe dist\teams-sync.exe] [-Sprache de|en]
 # Das Fenster muss kurz sichtbar sein; währenddessen nicht in die Fenster klicken.
 param(
   [string]$Exe = (Join-Path $PSScriptRoot '..\dist\teams-sync.exe'),
-  [string]$Basis = (Join-Path $env:TEMP 'teams-sync-test')
+  [string]$Basis = (Join-Path $env:TEMP 'teams-sync-test'),
+  [ValidateSet('de', 'en')][string]$Sprache = 'de'
 )
 $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path $Exe).Path
@@ -35,6 +36,14 @@ public static class W {
   }
 }
 "@
+# Beschriftungen und Textmuster je Sprache
+$X = @{
+  de = @{ Benachrichtigen = 'Vor Termin benachrichtigen'; Speichern = 'Speichern'; Zahl = 'Bitte eine Zahl von 0 bis 999'; Bereich = '0 bis 999'
+          Keine = 'Bisher keine Vorgabe'; Liste = 'In teams-sync.json stehen 5, 1440 Min'; Hinweise = 'Ganztägige|Bitte eine Zahl|In teams-sync.json stehen|Bisher keine Vorgabe' }
+  en = @{ Benachrichtigen = 'Notify before events'; Speichern = 'Save'; Zahl = 'Please enter a number from 0 to 999'; Bereich = '0 to 999'
+          Keine = 'Not set yet'; Liste = 'teams-sync.json contains 5, 1440 min'; Hinweise = 'All-day|Please enter a number|teams-sync.json contains|Not set yet' }
+}
+$L = $X[$Sprache]
 $ergebnis = [System.Collections.Generic.List[string]]::new()
 function Pruefe($name, $ok, $info) { $s = if ($ok) { 'OK  ' } else { 'FEHL' }; $ergebnis.Add("$s $name  [$info]") }
 
@@ -47,15 +56,15 @@ function Finde($wurzel, $name) {
   throw "nicht gefunden: $name"
 }
 # Minutenfeld = Nachbar des Kontrollkästchens
-function Feld($s) { [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetNextSibling((Finde $s.F 'Vor Termin benachrichtigen')) }
+function Feld($s, $name = $L.Benachrichtigen) { [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetNextSibling((Finde $s.F $name)) }
 function Wert($e) { $e.GetCurrentPattern($VP).Current.Value }
 function Sichtbar($e) { [W]::IsWindowVisible([IntPtr]$e.Current.NativeWindowHandle) }
-function Starte($name, $json) {
+function Starte($name, $json, $schalter = @('--sprache', $Sprache)) {
   $ordner = Join-Path $Basis $name
   if (Test-Path $ordner) { Remove-Item $ordner -Recurse -Force }
   New-Item -ItemType Directory $ordner | Out-Null
   [IO.File]::WriteAllText("$ordner\teams-sync.json", $json, (New-Object Text.UTF8Encoding($false)))
-  $p = Start-Process $Exe -ArgumentList '--gui', '--ordner', "`"$ordner`"" -PassThru
+  $p = Start-Process $Exe -ArgumentList (@('--gui', '--ordner', "`"$ordner`"") + $schalter) -PassThru
   for ($i = 0; $i -lt 100 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh() }
   Start-Sleep -Milliseconds 1500
   return @{ P = $p; F = $AE::FromHandle($p.MainWindowHandle); Ordner = $ordner }
@@ -63,7 +72,7 @@ function Starte($name, $json) {
 function Datei($s) { Get-Content "$($s.Ordner)\teams-sync.json" -Raw -Encoding UTF8 }
 function Json($s) { Datei $s | ConvertFrom-Json }
 function Klick($s, $name) { (Finde $s.F $name).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 700 }
-function Haken($s) { (Finde $s.F 'Vor Termin benachrichtigen').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern) }
+function Haken($s) { (Finde $s.F $L.Benachrichtigen).GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern) }
 function Tippe($e, $text) {
   # Feld leeren, dann Zeichen einzeln als WM_CHAR – so greift der Ziffernfilter des Feldes
   $e.GetCurrentPattern($VP).SetValue('')
@@ -73,7 +82,7 @@ function Tippe($e, $text) {
 }
 function Hinweis($s) {
   $alle = $s.F.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-  ($alle | Where-Object { $_.Current.Name -match 'Ganztägige|Bitte eine Zahl|In teams-sync.json stehen|Bisher keine Vorgabe' } | Select-Object -First 1).Current.Name
+  ($alle | Where-Object { $_.Current.Name -match $L.Hinweise } | Select-Object -First 1).Current.Name
 }
 function Ende($s) { $s.P.CloseMainWindow() | Out-Null; if (-not $s.P.WaitForExit(5000)) { $s.P.Kill() } }
 
@@ -87,31 +96,31 @@ try {
   Pruefe '1 geladen: Feld 15 sichtbar' ((Wert $feld) -eq '15' -and (Sichtbar $feld)) (Wert $feld)
   (Haken $s).Toggle(); Start-Sleep -Milliseconds 400
   Pruefe '1 Häkchen aus: Feld verborgen' (-not (Sichtbar $feld)) "sichtbar=$(Sichtbar $feld)"
-  Klick $s 'Speichern'
+  Klick $s $L.Speichern
   $j = Json $s
   Pruefe '1 aus gespeichert → []' ($j.erinnerungMinuten -is [array] -and $j.erinnerungMinuten.Count -eq 0) (ConvertTo-Json $j.erinnerungMinuten -Compress)
   Pruefe '1 Sicherung .alt' (Test-Path "$($s.Ordner)\teams-sync.json.alt") ''
   (Haken $s).Toggle(); Start-Sleep -Milliseconds 400
   Tippe $feld '12a34'
   Pruefe '1 Eingabe 12a34 → 123 (nur Ziffern, max. 3)' ((Wert $feld) -eq '123') (Wert $feld)
-  Klick $s 'Speichern'
+  Klick $s $L.Speichern
   $j = Json $s
   Pruefe '1 gespeichert 123' ($j.erinnerungMinuten -eq 123) (ConvertTo-Json $j.erinnerungMinuten -Compress)
   Pruefe '1 ganztägig unverändert []' ($j.erinnerungGanztagMinuten -is [array] -and $j.erinnerungGanztagMinuten.Count -eq 0) (ConvertTo-Json $j.erinnerungGanztagMinuten -Compress)
   Tippe $feld '0'
-  Klick $s 'Speichern'
+  Klick $s $L.Speichern
   Pruefe '1 gespeichert 0' ((Json $s).erinnerungMinuten -eq 0) (ConvertTo-Json (Json $s).erinnerungMinuten -Compress)
 
   # leeres Feld: roter Hinweis, Meldung, Datei bleibt
   Tippe $feld ''
-  Pruefe '1 leeres Feld: Hinweis' ((Hinweis $s) -match 'Bitte eine Zahl von 0 bis 999') (Hinweis $s)
+  Pruefe '1 leeres Feld: Hinweis' ((Hinweis $s) -match $L.Zahl) (Hinweis $s)
   $vorher = Datei $s
   # Knopf per BM_CLICK (asynchron), sonst blockiert das modale Meldungsfenster den Test
-  [W]::PostMessage([IntPtr](Finde $s.F 'Speichern').Current.NativeWindowHandle, 0x00F5, [IntPtr]0, [IntPtr]0) | Out-Null
+  [W]::PostMessage([IntPtr](Finde $s.F $L.Speichern).Current.NativeWindowHandle, 0x00F5, [IntPtr]0, [IntPtr]0) | Out-Null
   $d = [IntPtr]::Zero
   for ($i = 0; $i -lt 50 -and $d -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 100; $d = [W]::Dialog([uint32]$s.P.Id) }
   $text = if ($d -ne [IntPtr]::Zero) { ([W]::Kinder($d) | ForEach-Object { [W]::Text($_) } | Where-Object { $_ }) -join ' | ' } else { '' }
-  Pruefe '1 leeres Feld: Meldung' ($text -match '0 bis 999') $text
+  Pruefe '1 leeres Feld: Meldung' ($text -match $L.Bereich) $text
   if ($d -ne [IntPtr]::Zero) {
     $ok = [W]::Kinder($d) | Where-Object { [W]::Klasse($_) -eq 'Button' } | Select-Object -First 1
     [W]::PostMessage($ok, 0x00F5, [IntPtr]0, [IntPtr]0) | Out-Null
@@ -125,25 +134,54 @@ try {
 $s = Starte 'fall2' "{ $kopf }"
 try {
   Pruefe '2 geladen: Häkchen aus' ((Haken $s).Current.ToggleState -eq 'Off') (Haken $s).Current.ToggleState
-  Pruefe '2 Hinweis Kalender-Standard' ((Hinweis $s) -match 'Bisher keine Vorgabe') (Hinweis $s)
-  Klick $s 'Speichern'
+  Pruefe '2 Hinweis Kalender-Standard' ((Hinweis $s) -match $L.Keine) (Hinweis $s)
+  Klick $s $L.Speichern
   $j = Json $s
   Pruefe '2 kein erinnerungMinuten geschrieben' (-not ($j.PSObject.Properties.Name -contains 'erinnerungMinuten')) (($j.PSObject.Properties.Name) -join ',')
   (Haken $s).Toggle(); Start-Sleep -Milliseconds 400
   $feld = Feld $s
   Pruefe '2 Häkchen an: Vorschlag 15' ((Wert $feld) -eq '15' -and (Sichtbar $feld)) (Wert $feld)
-  Klick $s 'Speichern'
+  Klick $s $L.Speichern
   Pruefe '2 gespeichert 15' ((Json $s).erinnerungMinuten -eq 15) (ConvertTo-Json (Json $s).erinnerungMinuten -Compress)
 } finally { Ende $s }
 
 # 3) Liste und Ganztags-Wert aus der Datei bleiben, solange das Feld unverändert ist
 $s = Starte 'fall3' "{ $kopf, `"erinnerungMinuten`": [5, 1440], `"erinnerungGanztagMinuten`": 900 }"
 try {
-  Pruefe '3 Hinweis Liste' ((Hinweis $s) -match 'In teams-sync.json stehen 5, 1440 Min') (Hinweis $s)
-  Klick $s 'Speichern'
+  Pruefe '3 Hinweis Liste' ((Hinweis $s) -match $L.Liste) (Hinweis $s)
+  Klick $s $L.Speichern
   $j = Json $s
   Pruefe '3 Liste erhalten' (($j.erinnerungMinuten -join ',') -eq '5,1440') (ConvertTo-Json $j.erinnerungMinuten -Compress)
   Pruefe '3 ganztägig erhalten' ($j.erinnerungGanztagMinuten -eq 900) (ConvertTo-Json $j.erinnerungGanztagMinuten -Compress)
+} finally { Ende $s }
+
+# 4) Sprache: Auswahl stellt das Fenster sofort um und speichert nur das Feld „sprache“
+function Waehle($s, $eintrag) {
+  $c = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)
+  foreach ($k in $s.F.FindAll($TS::Descendants, $c)) {
+    $muster = $k.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $muster.Expand(); Start-Sleep -Milliseconds 300
+    $e = $k.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $eintrag)))
+    if ($e) { $e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+    $muster.Collapse(); Start-Sleep -Milliseconds 500
+    if ($e) { return }
+  }
+  throw "Auswahl nicht gefunden: $eintrag"
+}
+function Da($s, $name) { $null -ne $s.F.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name))) }
+$s = Starte 'fall4' "{ $kopf, `"erinnerungMinuten`": 20, `"eigenes`": `"bleibt`", `"sprache`": `"de`" }" @()
+try {
+  Pruefe '4 Feld sprache=de: Fenster deutsch' (Da $s 'Speichern') ''
+  $feld = Feld $s 'Vor Termin benachrichtigen'
+  Tippe $feld '33'
+  Waehle $s 'English'
+  Pruefe '4 English gewählt: Fenster englisch' ((Da $s 'Save') -and (Da $s 'Notify before events') -and -not (Da $s 'Speichern')) ''
+  $j = Json $s
+  Pruefe '4 sprache=en gespeichert' ($j.sprache -eq 'en') $j.sprache
+  Pruefe '4 übrige Felder unverändert' ($j.erinnerungMinuten -eq 20 -and $j.eigenes -eq 'bleibt' -and $j.icsUrl -eq 'https://example.invalid/kalender.ics') ''
+  Pruefe '4 ungespeicherte Eingabe bleibt stehen' ((Wert $feld) -eq '33') (Wert $feld)
+  Waehle $s 'Automatic'
+  Pruefe '4 Automatisch: Feld entfernt' (-not ((Json $s).PSObject.Properties.Name -contains 'sprache')) ''
 } finally { Ende $s }
 
 $ergebnis

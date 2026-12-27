@@ -30,6 +30,8 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Xml;
 
+using static TeamsSync.Sprache;
+
 namespace TeamsSync;
 
 record Prop(string Name, string Params, string Value);
@@ -173,7 +175,7 @@ sealed class Zonen
         if (TimeZoneInfo.TryConvertWindowsIdToIanaId(tzid, out var iana) && iana != null) return iana;
         if (tzid.StartsWith("W. Europe", StringComparison.OrdinalIgnoreCase)) return "Europe/Berlin";
         if (tzid.StartsWith("India", StringComparison.OrdinalIgnoreCase)) return "Asia/Kolkata";
-        if (gemeldet.Add(tzid)) log($"unbekannte Zeitzone '{tzid}' -> {Default}");
+        if (gemeldet.Add(tzid)) log(T("unbekannte Zeitzone '{0}' -> {1}", tzid, Default));
         return Default;
     }
 
@@ -214,7 +216,7 @@ sealed class Config
         foreach (var w in werte)
         {
             if (w is JsonValue v && v.TryGetValue<int>(out var x) && x is >= 0 and <= 40320) r.Add(x);
-            else throw new FatalException($"{name}: nur ganze Minuten von 0 bis 40320 (4 Wochen), als Zahl oder Liste");
+            else throw new FatalException(T("{0}: nur ganze Minuten von 0 bis 40320 (4 Wochen), als Zahl oder Liste", name));
         }
         return r.Distinct().OrderBy(x => x).ToList();
     }
@@ -253,31 +255,36 @@ static class Sync
 
     static void Log(string m)
     {
-        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {m}";
+        var line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " " + m;
         if (ausgabe != null) ausgabe(line); else Console.WriteLine(line);
         if (trocken || logPath == "") return;
         try { File.AppendAllText(logPath, line + Environment.NewLine, new UTF8Encoding(false)); } catch { }
     }
 
-    public const string Hilfe = """
+    public static string Hilfe => Englisch ? HilfeEn : HilfeDe;
+
+    const string HilfeDe = """
         teams-sync.exe – ICS-Feed (Outlook/Teams) in einen Google-Kalender spiegeln
 
           teams-sync.exe                     Oberfläche (bei Aufruf durch SYSTEM/Aufgabe: Abgleich)
           teams-sync.exe --gui               Oberfläche erzwingen
           teams-sync.exe --sync              Abgleich ohne Oberfläche
-          teams-sync.exe [--ordner <Pfad>] [--trocken] [--aufraeumen]
+          teams-sync.exe [--ordner <Pfad>] [--trocken] [--aufraeumen] [--sprache auto|de|en]
 
           --ordner      Ordner mit teams-sync.json, Token und Log (Standard: Ordner der exe)
           --trocken     nur lesen und anzeigen, was geändert würde (kein Schreiben, kein Log)
           --aufraeumen  Löschschutz aus: alles im Zielkalender löschen, was nicht im Feed steht
                         (auch Termine, die nicht von der Synchronisierung stammen)
+          --sprache     Sprache von Oberfläche, Ausgabe und Log (Standard: Feld sprache, sonst Windows)
+          Englische Schreibweisen gehen auch: --folder, --dry-run, --cleanup, --language, --help
 
         teams-sync.json:
           { "icsUrl": "...", "kalenderId": "...@group.calendar.google.com",
             "zeitzone": "Europe/Berlin", "token": "token.json",
             "clientSecret": "client_secret.json", "log": "sync.log",
             "loeschSchutzProzent": 50, "pauseMs": 150,
-            "erinnerungMinuten": 15, "erinnerungGanztagMinuten": [], "erinnerungenAusFeed": true }
+            "erinnerungMinuten": 15, "erinnerungGanztagMinuten": [], "erinnerungenAusFeed": true,
+            "sprache": "auto" }
 
         Erinnerungen: VALARM-Blöcke im Feed werden übernommen (Hinweis, Ton → Benachrichtigung,
         E-Mail → E-Mail; höchstens 5, nichts nach Beginn). Ohne VALARM gilt erinnerungMinuten
@@ -288,6 +295,40 @@ static class Sync
         aus = []); ganztägige Termine und Listen nur in teams-sync.json.
 
         Exit-Code: 0 = ok, 1 = Einzelfehler, 2 = Abbruch, 3 = läuft schon.
+        """;
+
+    const string HilfeEn = """
+        teams-sync.exe – mirror an ICS feed (Outlook/Teams) into a Google calendar
+
+          teams-sync.exe                     window (when run by SYSTEM/a scheduled task: sync)
+          teams-sync.exe --gui               always open the window
+          teams-sync.exe --sync              sync without a window
+          teams-sync.exe [--folder <path>] [--dry-run] [--cleanup] [--language auto|de|en]
+
+          --folder      folder with teams-sync.json, token, and log (default: folder of the exe)
+          --dry-run     only read and show what would change (writes nothing, no log)
+          --cleanup     turns off delete protection: deletes everything in the target calendar
+                        that is not in the feed (including events not created by teams-sync)
+          --language    language of window, output, and log (default: "sprache" field, then Windows)
+          The German spellings work too: --ordner, --trocken, --aufraeumen, --sprache, --hilfe
+
+        teams-sync.json (field names are German in every language):
+          { "icsUrl": "...", "kalenderId": "...@group.calendar.google.com",
+            "zeitzone": "America/New_York", "token": "token.json",
+            "clientSecret": "client_secret.json", "log": "sync.log",
+            "loeschSchutzProzent": 50, "pauseMs": 150,
+            "erinnerungMinuten": 15, "erinnerungGanztagMinuten": [], "erinnerungenAusFeed": true,
+            "sprache": "auto" }
+
+        Reminders: VALARM blocks in the feed are copied (display, audio → notification,
+        email → email; at most 5, none after the start). Without VALARM, erinnerungMinuten applies,
+        or erinnerungGanztagMinuten for all-day events: a number or a list (minutes before the start),
+        [] = no reminder, leave the field out = default of the Google calendar.
+        Outlook/Exchange publishes calendars without VALARM, so only these settings count there.
+        Window (since 1.3): "Notify before events" sets erinnerungMinuten (0–999, off = []);
+        all-day events and lists can only be set in teams-sync.json.
+
+        Exit code: 0 = OK, 1 = some events failed, 2 = aborted, 3 = already running.
         """;
 
     /// Ein Abgleich. vorgabe: Einstellungen aus der Oberfläche statt teams-sync.json,
@@ -303,25 +344,25 @@ static class Sync
         try { haveLock = mutex.WaitOne(0); } catch (AbandonedMutexException) { haveLock = true; }
         if (!haveLock)
         {
-            if (zeile != null) zeile("teams-sync läuft bereits (z. B. die geplante Aufgabe) – später erneut versuchen.");
-            else Console.Error.WriteLine("teams-sync läuft bereits – beendet.");
+            if (zeile != null) zeile(T("teams-sync läuft bereits (z. B. die geplante Aufgabe) – später erneut versuchen."));
+            else Console.Error.WriteLine(T("teams-sync läuft bereits – beendet."));
             return 3;
         }
 
         try
         {
             cfg = vorgabe ?? LadeConfig(ordner);
-            if (cfg.IcsUrl == "" || cfg.KalenderId == "") throw new FatalException("icsUrl und kalenderId müssen gesetzt sein");
+            if (cfg.IcsUrl == "" || cfg.KalenderId == "") throw new FatalException(T("icsUrl und kalenderId müssen gesetzt sein"));
             logPath = Pfad(ordner, cfg.Log);
             RotiereLog();
             zonen = new Zonen(cfg.Zeitzone, Log);
             basisUrl = $"https://www.googleapis.com/calendar/v3/calendars/{Uri.EscapeDataString(cfg.KalenderId)}/events";
-            if (trocken) Log("TROCKENLAUF – es wird nichts geschrieben");
+            if (trocken) Log(T("TROCKENLAUF – es wird nichts geschrieben"));
             return Lauf(ordner).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
-            Log("ABBRUCH: " + (ex is FatalException ? ex.Message : ex.ToString()));
+            Log(T("ABBRUCH: {0}", ex is FatalException ? ex.Message : ex.ToString()));
             return 2;
         }
         finally { if (haveLock) mutex.ReleaseMutex(); ausgabe = null; }
@@ -332,9 +373,9 @@ static class Sync
     static Config LadeConfig(string ordner)
     {
         var f = Path.Combine(ordner, "teams-sync.json");
-        if (!File.Exists(f)) throw new FatalException($"Konfiguration fehlt: {f} (siehe --hilfe)");
+        if (!File.Exists(f)) throw new FatalException(T("Konfiguration fehlt: {0} (siehe --hilfe)", f));
         var c = Config.AusJson(JsonNode.Parse(File.ReadAllText(f))!.AsObject());
-        if (c.IcsUrl == "" || c.KalenderId == "") throw new FatalException("icsUrl und kalenderId müssen in teams-sync.json stehen");
+        if (c.IcsUrl == "" || c.KalenderId == "") throw new FatalException(T("icsUrl und kalenderId müssen in teams-sync.json stehen"));
         return c;
     }
 
@@ -380,7 +421,7 @@ static class Sync
             if (rate && versuch < 6)
             {
                 var warte = retryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, versuch + 1) + Random.Shared.NextDouble());
-                if (versuch >= 2) Log($"HTTP {status} (Ratenbegrenzung), warte {warte.TotalSeconds:0} s");
+                if (versuch >= 2) Log(T("HTTP {0} (Ratenbegrenzung), warte {1:0} s", status, warte.TotalSeconds));
                 await Task.Delay(warte);
                 continue;
             }
@@ -541,6 +582,12 @@ static class Sync
 
     enum Stufe { Voll, OhneAusnahmen, OhneSerie, Minimal }
 
+    /// Nur für die Anzeige.
+    static string StufenName(Stufe s) => s switch
+    {
+        Stufe.OhneAusnahmen => T("OhneAusnahmen"), Stufe.OhneSerie => T("OhneSerie"), Stufe.Minimal => T("Minimal"), _ => T("Voll")
+    };
+
     static JsonObject? Koerper(VEvent e, Stufe stufe, bool istInstanz)
     {
         var se = StartEnde(e);
@@ -596,20 +643,20 @@ static class Sync
             if (st == Stufe.OhneAusnahmen && !e.All("EXDATE").Any() && !e.All("RDATE").Any()) continue;
             if (st == Stufe.OhneSerie && e.Get("RRULE") == null) continue;
             var b = Koerper(e, st, istInstanz);
-            if (b == null) { Log($"FEHLER {was} {e.Uid}: DTSTART nicht lesbar"); return null; }
+            if (b == null) { Log(T("FEHLER {0} {1}: DTSTART nicht lesbar", was, e.Uid)); return null; }
             SetzeHash(b, hash);
             var (s, txt) = await Api(m, url, b);
             await Pause();
             if (Ok(s))
             {
-                if (st != Stufe.Voll) Log($"{was} nur in Stufe {st} übernommen: {e.Uid} (vorher: {letzter})");
+                if (st != Stufe.Voll) Log(T("{0} nur in Stufe {1} übernommen: {2} (vorher: {3})", was, StufenName(st), e.Uid, letzter));
                 try { return JsonNode.Parse(txt)?["id"]?.GetValue<string>() ?? ""; } catch { return ""; }
             }
             letzter = $"HTTP {s} {Kurz(txt)}";
             // Nur Inhaltsfehler (400) rechtfertigen eine abgespeckte Fassung.
             if (s != 400) break;
         }
-        Log($"FEHLER {was} {e.Uid}: {letzter}");
+        Log(T("FEHLER {0} {1}: {2}", was, e.Uid, letzter));
         return null;
     }
 
@@ -635,17 +682,17 @@ static class Sync
                 using var res = await Http.GetAsync(cfg.IcsUrl);
                 ics = await res.Content.ReadAsStringAsync();
                 if (res.IsSuccessStatusCode && ics.Contains("BEGIN:VCALENDAR")) break;
-                if (v >= 2) throw new FatalException($"ICS HTTP {(int)res.StatusCode}, kein VCALENDAR");
+                if (v >= 2) throw new FatalException(T("ICS HTTP {0}, kein VCALENDAR", (int)res.StatusCode));
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
             {
-                if (v >= 2) throw new FatalException("ICS nicht ladbar: " + ex.Message);
+                if (v >= 2) throw new FatalException(T("ICS nicht ladbar: {0}", ex.Message));
             }
             await Task.Delay(TimeSpan.FromSeconds(10 * (v + 1)));
         }
 
         var alle = Ics.Parse(ics);
-        Log($"ICS geladen: {alle.Count} VEVENTs");
+        Log(T("ICS geladen: {0} VEVENTs", alle.Count));
 
         // Hauptermine und Ausnahmen trennen
         var master = new Dictionary<string, VEvent>();
@@ -665,11 +712,11 @@ static class Sync
         }
         var abgesagt = master.Values.Where(e => e.IsCancelled).Select(e => e.Uid).ToList();
         foreach (var u in abgesagt) master.Remove(u);
-        Log($"Hauptermine: {master.Count}, Serien-Ausnahmen: {ausnahmen.Count}, abgesagt: {abgesagt.Count}" + (ohneDtstart > 0 ? $", ohne DTSTART: {ohneDtstart}" : ""));
+        Log(T("Hauptermine: {0}, Serien-Ausnahmen: {1}, abgesagt: {2}", master.Count, ausnahmen.Count, abgesagt.Count) + (ohneDtstart > 0 ? T(", ohne DTSTART: {0}", ohneDtstart) : ""));
         int mitAlarm = master.Values.Concat(ausnahmen).Count(e => e.Alarme.Count > 0);
-        string V(List<int>? l) => l == null ? "Kalender-Standard" : l.Count == 0 ? "keine" : string.Join("/", l) + " min";
-        Log($"Erinnerungen: VALARM im Feed bei {mitAlarm} Terminen" + (cfg.ErinnerungenAusFeed ? "" : " (ignoriert)") +
-            $", sonst Termine: {V(cfg.ErinnerungMinuten)}, ganztägig: {V(cfg.ErinnerungGanztagMinuten)}");
+        string V(List<int>? l) => l == null ? T("Kalender-Standard") : l.Count == 0 ? T("keine") : string.Join("/", l) + " min";
+        Log(T("Erinnerungen: VALARM im Feed bei {0} Terminen", mitAlarm) + (cfg.ErinnerungenAusFeed ? "" : T(" (ignoriert)")) +
+            T(", sonst Termine: {0}, ganztägig: {1}", V(cfg.ErinnerungMinuten), V(cfg.ErinnerungGanztagMinuten)));
 
         // Vorhandene Google-Termine vollständig lesen
         var items = new List<JsonNode>();
@@ -678,7 +725,7 @@ static class Sync
         {
             var url = $"{basisUrl}?maxResults=2500&showDeleted=true" + (page != null ? "&pageToken=" + Uri.EscapeDataString(page) : "");
             var (s, txt) = await Api(HttpMethod.Get, url);
-            if (!Ok(s)) throw new FatalException($"Terminliste HTTP {s}: {Kurz(txt)}");
+            if (!Ok(s)) throw new FatalException(T("Terminliste HTTP {0}: {1}", s, Kurz(txt)));
             var j = JsonNode.Parse(txt)!;
             foreach (var it in j["items"]?.AsArray() ?? new JsonArray()) if (it != null) items.Add(it);
             page = j["nextPageToken"]?.GetValue<string>();
@@ -698,7 +745,7 @@ static class Sync
         }
         static bool Aktiv(JsonNode it) => it["status"]?.GetValue<string>() != "cancelled";
         int gAktiv = gMaster.Values.Count(l => l.Any(Aktiv));
-        Log($"Google: {items.Count} Einträge, davon {gAktiv} aktive Hauptermine");
+        Log(T("Google: {0} Einträge, davon {1} aktive Hauptermine", items.Count, gAktiv));
 
         int neu = 0, upd = 0, gleich = 0, del = 0, err = 0, ausn = 0;
         var masterIds = new Dictionary<string, string>();
@@ -709,7 +756,7 @@ static class Sync
         {
             if (kontingentErschoepft) break;
             var full = Koerper(e, Stufe.Voll, false);
-            if (full == null) { err++; Log($"FEHLER {e.Uid}: DTSTART nicht lesbar"); continue; }
+            if (full == null) { err++; Log(T("FEHLER {0}: DTSTART nicht lesbar", e.Uid)); continue; }
             var h = Hash(full);
             gMaster.TryGetValue(e.Uid, out var vorhanden);
             var ziel = vorhanden?.FirstOrDefault(Aktiv) ?? vorhanden?.FirstOrDefault();
@@ -720,14 +767,14 @@ static class Sync
                 var gid = ziel["id"]!.GetValue<string>();
                 masterIds[e.Uid] = gid;
                 if (Aktiv(ziel) && HashVon(ziel) == h) { gleich++; continue; }
-                if (trocken) { upd++; Log($"würde ändern: {Kurz1(e)}" + (Aktiv(ziel) ? "" : " (wiederherstellen)")); continue; }
-                var r = await Schreibe(HttpMethod.Put, $"{basisUrl}/{Uri.EscapeDataString(gid)}", e, false, h, "Ändern");
+                if (trocken) { upd++; Log(T("würde ändern: {0}", Kurz1(e)) + (Aktiv(ziel) ? "" : T(" (wiederherstellen)"))); continue; }
+                var r = await Schreibe(HttpMethod.Put, $"{basisUrl}/{Uri.EscapeDataString(gid)}", e, false, h, T("Ändern"));
                 if (r != null) { upd++; neuGeschrieben.Add(e.Uid); } else err++;
             }
             else
             {
-                if (trocken) { neu++; Log($"würde anlegen: {Kurz1(e)}"); continue; }
-                var r = await Schreibe(HttpMethod.Post, basisUrl, e, false, h, "Anlegen");
+                if (trocken) { neu++; Log(T("würde anlegen: {0}", Kurz1(e))); continue; }
+                var r = await Schreibe(HttpMethod.Post, basisUrl, e, false, h, T("Anlegen"));
                 if (r != null) { neu++; neuGeschrieben.Add(e.Uid); if (r != "") masterIds[e.Uid] = r; } else err++;
             }
         }
@@ -745,11 +792,11 @@ static class Sync
             if (ov.IsCancelled)
             {
                 if (gi != null && !Aktiv(gi) && !serieNeu) { gleich++; continue; }
-                if (trocken) { ausn++; Log($"würde Einzeltermin absagen: {Kurz1(ov)} [{iid}]"); await PruefeInstanz(url, iid); continue; }
+                if (trocken) { ausn++; Log(T("würde Einzeltermin absagen: {0} [{1}]", Kurz1(ov), iid)); await PruefeInstanz(url, iid); continue; }
                 var (s, txt) = await Api(HttpMethod.Delete, url);
                 await Pause();
                 if (Ok(s) || s is 404 or 410) ausn++;
-                else { err++; Log($"FEHLER Absage {iid}: HTTP {s} {Kurz(txt)}"); }
+                else { err++; Log(T("FEHLER Absage {0}: HTTP {1} {2}", iid, s, Kurz(txt))); }
                 continue;
             }
 
@@ -757,8 +804,8 @@ static class Sync
             if (body == null) { err++; continue; }
             var h = Hash(body);
             if (gi != null && Aktiv(gi) && HashVon(gi) == h && !serieNeu) { gleich++; continue; }
-            if (trocken) { ausn++; Log($"würde Einzeltermin setzen: {Kurz1(ov)} [{iid}]"); await PruefeInstanz(url, iid); continue; }
-            var rr = await Schreibe(HttpMethod.Put, url, ov, true, h, "Einzeltermin");
+            if (trocken) { ausn++; Log(T("würde Einzeltermin setzen: {0} [{1}]", Kurz1(ov), iid)); await PruefeInstanz(url, iid); continue; }
+            var rr = await Schreibe(HttpMethod.Put, url, ov, true, h, T("Einzeltermin"));
             if (rr != null) ausn++; else err++;
         }
 
@@ -768,43 +815,43 @@ static class Sync
         kandidaten.AddRange(duplikate);
         var weg = kandidaten.Where(it => aufraeumen || HashVon(it) != null).ToList();
         if (kandidaten.Count > weg.Count)
-            Log($"{kandidaten.Count - weg.Count} Termine ohne Sync-Kennung im Zielkalender bleiben unangetastet");
+            Log(T("{0} Termine ohne Sync-Kennung im Zielkalender bleiben unangetastet", kandidaten.Count - weg.Count));
         int grenze = gAktiv * cfg.LoeschSchutzProzent / 100;
         if (weg.Count > 0 && master.Count == 0)
         {
-            Log($"LÖSCHSCHUTZ: Feed ist leer – {weg.Count} Löschungen ausgelassen");
+            Log(T("LÖSCHSCHUTZ: Feed ist leer – {0} Löschungen ausgelassen", weg.Count));
             err++;
         }
         else if (weg.Count > 0 && master.Count < grenze && !aufraeumen)
         {
-            Log($"LÖSCHSCHUTZ: Feed hat nur {master.Count} Termine bei {gAktiv} in Google – {weg.Count} Löschungen ausgelassen");
+            Log(T("LÖSCHSCHUTZ: Feed hat nur {0} Termine bei {1} in Google – {2} Löschungen ausgelassen", master.Count, gAktiv, weg.Count));
             err++;
         }
         else
         {
-            if (weg.Count > 0) Log($"zu löschen: {weg.Count}" + (aufraeumen ? " (Aufräumlauf)" : ""));
+            if (weg.Count > 0) Log(T("zu löschen: {0}", weg.Count) + (aufraeumen ? T(" (Aufräumlauf)") : ""));
             foreach (var it in weg)
             {
                 if (kontingentErschoepft) break;
                 var gid = it["id"]!.GetValue<string>();
                 var titel = it["summary"]?.GetValue<string>() ?? "";
-                if (trocken) { del++; if (del <= 25) Log($"würde löschen: {titel} ({it["start"]?["dateTime"] ?? it["start"]?["date"]})"); continue; }
+                if (trocken) { del++; if (del <= 25) Log(T("würde löschen: {0} ({1})", titel, it["start"]?["dateTime"] ?? it["start"]?["date"])); continue; }
                 var (s, txt) = await Api(HttpMethod.Delete, $"{basisUrl}/{Uri.EscapeDataString(gid)}");
                 await Pause();
-                if (Ok(s) || s is 404 or 410) { del++; if (del % 1000 == 0) Log($"… {del} gelöscht"); }
-                else { err++; Log($"LÖSCHFEHLER {it["iCalUID"]}: HTTP {s} {Kurz(txt)}"); }
+                if (Ok(s) || s is 404 or 410) { del++; if (del % 1000 == 0) Log(T("… {0} gelöscht", del)); }
+                else { err++; Log(T("LÖSCHFEHLER {0}: HTTP {1} {2}", it["iCalUID"], s, Kurz(txt))); }
             }
         }
 
-        if (kontingentErschoepft) { err++; Log("Google-Kontingent erschöpft (quotaExceeded) – Rest im nächsten Lauf"); }
-        Log($"fertig: neu={neu} geändert={upd} unverändert={gleich} einzeltermine={ausn} gelöscht={del} fehler={err}");
+        if (kontingentErschoepft) { err++; Log(T("Google-Kontingent erschöpft (quotaExceeded) – Rest im nächsten Lauf")); }
+        Log(T("fertig: neu={0} geändert={1} unverändert={2} einzeltermine={3} gelöscht={4} fehler={5}", neu, upd, gleich, ausn, del, err));
         return err > 0 ? 1 : 0;
     }
 
     static async Task PruefeInstanz(string url, string iid)
     {
         var (s, _) = await Api(HttpMethod.Get, url);
-        Log(Ok(s) ? $"  Instanz {iid} vorhanden" : $"  Instanz {iid} nicht gefunden (HTTP {s})");
+        Log(Ok(s) ? T("  Instanz {0} vorhanden", iid) : T("  Instanz {0} nicht gefunden (HTTP {1})", iid, s));
     }
 
     static string Kurz1(VEvent e)

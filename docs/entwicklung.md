@@ -12,7 +12,15 @@
 - Fingerabdruck je Google-Termin in `extendedProperties.private.tsHash`. Er umfasst auch die Erinnerung –
   wer die Vorgabe ändert, löst einmalig das Neuschreiben aller betroffenen Termine aus (gemessen:
   548 Termine + 20 Einzeltermine aus Serien in rund 5 Minuten).
-- Zeitzonen aus Outlook (z. B. „W. Europe Standard Time“) werden auf IANA-Namen abgebildet.
+- Zeitzonen aus Outlook (z. B. „W. Europe Standard Time“) werden auf IANA-Namen abgebildet. Die Namen sind
+  Windows-Kennungen und auf jedem Windows gleich, unabhängig von der Anzeigesprache.
+- **Sprache (ab 1.4):** Deutsche Texte stehen im Quelltext als `T("…{0}…", wert)`, die englischen Entsprechungen in der
+  Tabelle in `Sprache.cs` (`{0|event|events}` wählt Einzahl/Mehrzahl). Vorrang: `--sprache` vor Feld `sprache` vor
+  Windows-Anzeigesprache. Die Hilfe (`--hilfe`) hat zwei eigene Fassungen in `Program.cs`.
+- **Nie durch `T(…)`:** alles, was in `Koerper`, `Hash` und `tsHash` steckt, die JSON-Feldnamen, der Aufgabenname
+  „Teams-Sync“. Ein übersetzter Wert im Termin-Körper würde den Fingerabdruck ändern und alles neu schreiben.
+- Auf englischem Windows ist auch `sync.log` englisch (`errors=0` statt `fehler=0`). Wertet ein Skript das Log aus,
+  `"sprache": "de"` in `teams-sync.json` festlegen.
 
 ## Fallen
 
@@ -59,10 +67,16 @@
 
 ## Tests
 
-- **Oberfläche (ab 1.3):** `powershell -ExecutionPolicy Bypass -File tests\oberflaeche-test.ps1` – startet die
-  EXE in Wegwerf-Ordnern (ohne Google), 21 Prüfungen: Laden, Häkchen aus → `[]`, Ziffernfilter
+- **Sprache (ab 1.4):** `powershell -ExecutionPolicy Bypass -File tests\sprache-test.ps1` – jeder verwendete Text hat eine
+  englische Entsprechung, gleiche Platzhalter, keine verwaisten Einträge, keine Texte mit Umlauten außerhalb von `T(…)`.
+- **Gleicher Inhalt in Google (1.4.0):** 1.3.0 und 1.4.0 gegen eine örtliche Attrappe von Feed und Google-API mit
+  10 Kunst-Terminen (Zeitzonen, Serie, Ausnahmen, Ganztag, VALARM, Ausweichstufe). Die geschriebenen Anfragen waren bytegleich
+  unter de-DE, en-US, th-TH und fi-FI; ein englischer Lauf nach einem Lauf mit 1.3.0 schrieb nichts.
+- **Oberfläche (ab 1.3):** `powershell -ExecutionPolicy Bypass -File tests\oberflaeche-test.ps1 [-Sprache de|en]` – startet die
+  EXE in Wegwerf-Ordnern (ohne Google), 27 Prüfungen: Laden, Häkchen aus → `[]`, Ziffernfilter
   („12a34“ → 123), 0, leeres Feld (Hinweis, Meldung, Datei unverändert), alte Datei ohne Schlüssel,
-  Liste und Ganztags-Wert bleiben erhalten. Ergebnis 1.3.0: 21/21.
+  Liste und Ganztags-Wert bleiben erhalten, Sprachwechsel im Fenster. Ergebnis 1.3.0: 21/21,
+  1.4.0: 27/27 in beiden Sprachen.
 - **Trockenlauf** gegen echten Feed und echten Kalender: `teams-sync.exe --sync --trocken` schreibt nichts.
   Bei unveränderter Konfiguration muss nach einem Update `unverändert=<alle>` kommen, sonst würde das Update
   alles neu schreiben (so geprüft für 1.1.0 und 1.2.0).

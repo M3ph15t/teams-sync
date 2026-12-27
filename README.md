@@ -1,135 +1,170 @@
 # teams-sync
 
-<img src="icon/teams-sync-256.png" width="96" align="right" alt="Programmsymbol">
+**English** | [Deutsch](README.de.md)
 
-Spiegelt einen Outlook/Teams-Kalender (veröffentlichter ICS-Link) in einen Google-Kalender.
-C# (.NET 8, Windows Forms), eine Datei, rund 260 KB. Mit Oberfläche zum Einrichten; den Abgleich
-selbst erledigt eine geplante Aufgabe alle paar Minuten.
+<img src="icon/teams-sync-256.png" width="96" align="right" alt="Program icon">
 
-## Oberfläche
+Mirrors an Outlook/Teams calendar (published ICS link) into a Google calendar.
+C# (.NET 8, Windows Forms), a single file of about 500 KB. It has a window for setup; the sync itself
+is done by a scheduled task every few minutes.
 
-Doppelklick auf `teams-sync.exe` öffnet das Fenster. Arbeitsordner ist der Ordner der EXE
-(anderer Ordner: `--gui --ordner <Pfad>`).
+Window, messages, and log are available in English and German (since 1.4). The language follows the
+Windows display language: German on German Windows, English everywhere else.
 
-- **Quelle:** ICS-Adresse eintragen; „Prüfen“ lädt den Feed und zählt Termine, Serien und Einzeltermine.
-- **Google-Konto:** „Client-Datei …“ übernimmt die `client_secret.json` (OAuth-Client vom Typ
-  „Desktop-App“). „Anmelden …“ öffnet den Browser und nimmt die Rückleitung auf
-  `http://127.0.0.1:<freier Port>/` entgegen (Loopback mit PKCE). Das Ergebnis landet in `token.json`.
-- **Zielkalender:** Auswahl aus allen beschreibbaren Kalendern des Kontos, „Neuer Kalender …“ legt
-  einen an. Hauptkalender und Kalenderwechsel nur nach Rückfrage.
-- **Automatik:** zeigt den Zustand der geplanten Aufgabe „Teams-Sync“; „Einrichten …“ legt sie per
-  `schtasks` an (als SYSTEM, Intervall wählbar, fragt nach Adminrechten).
-- **Erinnerung:** „Vor Termin benachrichtigen“ an = Benachrichtigung so viele Minuten vor Beginn wie im
-  Feld steht (0–999, nur Ziffern, 0 = bei Beginn), aus = keine Erinnerung. Gilt für Termine mit Uhrzeit
-  ohne Erinnerung im Feed (`erinnerungMinuten`); ganztägige Termine und Listen mehrerer Zeiten nur in
-  `teams-sync.json` – stehen dort mehrere Werte, bleiben sie erhalten, solange das Feld unverändert bleibt.
-- **Trockenlauf** mit den Werten im Fenster, ohne zu speichern; **Jetzt synchronisieren** speichert vorher.
-- `teams-sync.json` wird ersetzt statt neu geschrieben: unbekannte Schlüssel bleiben erhalten, die
-  Vorversion liegt danach als `.alt` daneben.
+## Window
 
-## Aufruf ohne Oberfläche
+Double-click `teams-sync.exe` to open the window. The working folder is the folder of the EXE
+(for another folder: `--gui --folder <path>`).
+
+- **Source:** enter the ICS address; "Check" loads the feed and counts events, series, and single occurrences.
+- **Google account:** "Client file…" imports the `client_secret.json` (OAuth client of type
+  "Desktop app"). "Sign in…" opens your browser and receives the redirect at
+  `http://127.0.0.1:<free port>/` (loopback with PKCE). The result is saved to `token.json`.
+- **Target calendar:** choose from all calendars your account can write to; "New calendar…" creates
+  one. Using the primary calendar or changing the calendar needs a confirmation.
+- **Reminder:** "Notify before events" on = notification the given number of minutes before the start
+  (0–999, digits only, 0 = at the start), off = no reminder. Applies to timed events
+  without a reminder in the feed (`erinnerungMinuten`); all-day events and lists of several times can only be set in
+  `teams-sync.json`. If it contains several values, they are kept as long as you do not change the field.
+- **Schedule:** shows the state of the scheduled task "Teams-Sync"; "Set up…" creates it with
+  `schtasks` (as SYSTEM, interval of your choice, asks for administrator rights).
+- **Sprache / Language:** Automatic, Deutsch, or English. Takes effect immediately and is saved right away.
+- **Dry run** uses the values in the window without saving them; **Sync now** saves them first.
+- `teams-sync.json` is updated, not rebuilt: unknown fields are kept, and the
+  previous version is saved next to it as `.alt`.
+
+## Running without the window
 
 ```
-teams-sync.exe --sync [--ordner <Pfad>] [--trocken] [--aufraeumen]
+teams-sync.exe --sync [--folder <path>] [--dry-run] [--cleanup] [--language auto|de|en]
 ```
 
-- Ohne Argumente läuft der Abgleich automatisch, wenn der Aufruf von SYSTEM oder aus einer nicht
-  interaktiven Sitzung kommt (geplante Aufgabe, SSH). `--trocken` und `--aufraeumen` schalten
-  ebenfalls in den Abgleich.
-- `--ordner`: Ordner mit `teams-sync.json`, Token und Log (Standard: Ordner der EXE)
-- `--trocken`: nur lesen und anzeigen, was passieren würde; schreibt weder in Google noch ins Log
-- `--aufraeumen`: Löschschutz aus – alles im Zielkalender löschen, was nicht im Feed steht, auch
-  Termine, die nicht von der Synchronisierung stammen
-- Rückgabewert: 0 ok, 1 Einzelfehler, 2 Abbruch, 3 läuft schon
-- Die EXE ist eine Windows-Anwendung: Aus cmd/PowerShell gestartet wartet die Konsole nicht auf sie.
-  Die Ausgabe erscheint trotzdem, Rückgabewert und Ergebnis stehen in `sync.log`.
+- Without arguments, the sync runs automatically when the program is started by SYSTEM or from a
+  non-interactive session (scheduled task, SSH). `--dry-run` and `--cleanup` also switch
+  to the sync.
+- `--folder`: folder with `teams-sync.json`, token, and log (default: folder of the EXE)
+- `--dry-run`: only read and show what would happen; writes neither to Google nor to the log
+- `--cleanup`: turns off delete protection – deletes everything in the target calendar that is not in the feed,
+  including events that were not created by the sync
+- `--language`: language for this run; overrides the `sprache` field
+- The German spellings `--ordner`, `--trocken`, `--aufraeumen`, `--sprache`, and `--hilfe` work as well.
+- Exit code: 0 OK, 1 some events failed, 2 aborted, 3 already running
+- The EXE is a Windows application: when started from cmd/PowerShell, the console does not wait for it.
+  The output still appears, and the result is in `sync.log`.
 
-## Einrichten
+## Setup
 
-1. ICS-Link des Kalenders in Outlook veröffentlichen (Einstellungen → Kalender → Freigegebene
-   Kalender → Kalender veröffentlichen).
-2. In der Google Cloud Console ein Projekt mit der Google Calendar API anlegen, einen OAuth-Client
-   vom Typ „Desktop-App“ erstellen und die `client_secret.json` herunterladen.
-3. `teams-sync.exe` in einen eigenen Ordner legen, starten, Client-Datei laden, anmelden,
-   Zielkalender wählen, „Einrichten …“ für die Automatik.
+You need Windows x64 and the .NET Desktop Runtime 8 or later.
 
-Ohne Oberfläche: `teams-sync.beispiel.json` nach `teams-sync.json` kopieren und ausfüllen.
+### 1. Publish the Outlook calendar
 
-| Feld | Bedeutung |
+In Outlook on the web: **Settings → Calendar → Shared calendars → Publish a calendar**. Choose the calendar and
+the level of detail, select **Publish**, and copy the **ICS** link. Anyone who has this link can read the calendar,
+so keep it private. Your organization may have turned off publishing.
+
+### 2. Create a Google OAuth client
+
+In the [Google Cloud console](https://console.cloud.google.com/):
+
+1. Create a project.
+2. **APIs & Services → Library**: find **Google Calendar API** and select **Enable**.
+3. **Google Auth platform → Branding**: if the platform is not configured yet, select **Get started** and enter the app name,
+   the audience, and a contact address. A private Google account needs the audience **External**.
+4. **Google Auth platform → Audience**: while the publishing status is **Testing**, add your own account under
+   **Test users**. Note that Google expires sign-ins of apps in testing
+   [after 7 days](https://developers.google.com/identity/protocols/oauth2#expiration); with **Publish app** (status
+   "In production") this limit does not apply. Google may then show a warning about an unverified app when you sign in.
+5. **Google Auth platform → Clients → Create client**: application type **Desktop app**, select **Create**, and
+   download the JSON file (`client_secret.json`).
+
+### 3. Set up teams-sync
+
+Put `teams-sync.exe` in its own folder and start it. Enter the ICS address, load the client file, sign in,
+choose the target calendar, and save. Try "Dry run" first; then use "Set up…" to create the scheduled task.
+
+Without the window: copy `teams-sync.beispiel.json` to `teams-sync.json` and fill it in. The field names are
+German in every language:
+
+| Field | Meaning |
 |---|---|
-| `icsUrl` | veröffentlichter ICS-Link |
-| `kalenderId` | ID des Google-Kalenders |
-| `zeitzone` | z. B. `Europe/Berlin` |
-| `token`, `clientSecret`, `log` | Dateinamen, relativ zum Ordner oder absolut |
-| `loeschSchutzProzent` | unter diesem Anteil (Feed gegenüber Google) wird nichts gelöscht |
-| `pauseMs` | Pause zwischen Schreibaufrufen |
-| `erinnerungMinuten` | Erinnerung für Termine ohne VALARM im Feed, Minuten vor Beginn (Zahl oder Liste, `[]` = keine, fehlt = Standard des Google-Kalenders) |
-| `erinnerungGanztagMinuten` | dasselbe für ganztägige Termine |
-| `erinnerungenAusFeed` | VALARM-Blöcke aus dem Feed übernehmen (Standard `true`) |
+| `icsUrl` | published ICS link |
+| `kalenderId` | ID of the Google calendar |
+| `zeitzone` | time zone, for example `America/New_York` (default `Europe/Berlin`) |
+| `token`, `clientSecret`, `log` | file names, relative to the folder or absolute |
+| `loeschSchutzProzent` | delete protection: below this percentage (feed compared with Google), nothing is deleted |
+| `pauseMs` | pause between write requests |
+| `erinnerungMinuten` | reminder for events without VALARM in the feed, minutes before the start (number or list, `[]` = none, missing = default of the Google calendar) |
+| `erinnerungGanztagMinuten` | the same for all-day events |
+| `erinnerungenAusFeed` | copy VALARM blocks from the feed (default `true`) |
+| `sprache` | language: `auto` (default), `de`, or `en` |
 
-`token.json` darf `client_id`/`client_secret` selbst enthalten, sonst wird `client_secret.json`
-gelesen (Format `installed` oder `web`). **Token, Client-Secret und `teams-sync.json` gehören nie
-ins Repository** – sie stehen in `.gitignore`. Die EXE enthält selbst keine Zugangsdaten.
+With `auto`, the scheduled task uses the display language of the SYSTEM account, which can differ from yours.
+If you want the log in a certain language, choose it in the window.
 
-## Wie abgeglichen wird
+`token.json` may contain `client_id`/`client_secret` itself; otherwise `client_secret.json`
+is read (format `installed` or `web`). **Token, client secret, and `teams-sync.json` never belong
+in the repository** – they are listed in `.gitignore`. The EXE itself contains no credentials.
 
-- Jeder Google-Termin trägt einen Inhalts-Fingerabdruck (`extendedProperties.private.tsHash`); nur
-  geänderte Termine werden geschrieben. Outlook setzt `DTSTAMP` bei jedem Abruf neu, darauf kann man
-  sich nicht verlassen.
-- **Gelöscht werden nur Termine, die die Synchronisierung selbst angelegt hat** und die nicht mehr im
-  Feed stehen. Eigene Termine im Zielkalender bleiben unangetastet (außer mit `--aufraeumen`) – auch
-  ein versehentlich gewählter Hauptkalender nimmt so keinen Schaden.
-- Die Terminliste wird vollständig geblättert, gelöschte Termine eingeschlossen.
-- Serien: Haupttermin bleibt Haupttermin, `RECURRENCE-ID` wird als Ausnahme gesetzt bzw. abgesagt,
-  `EXDATE`/`RDATE` werden übernommen.
-- Ratenbegrenzung (403/429/5xx): Wartezeit und bis zu sechs Wiederholungen.
-- Löschschutz: Ist der Feed leer oder deutlich kleiner als der Google-Kalender, wird nichts gelöscht.
-- Log mit Rotation ab 5 MB (`sync.log.1`).
+## How the sync works
 
-## Erinnerungen (ab 1.2)
+- Every Google event carries a fingerprint of its content (`extendedProperties.private.tsHash`); only
+  changed events are written. Outlook sets a new `DTSTAMP` on every download, so it cannot be used for this.
+- **Only events created by the sync itself are deleted** when they are no longer in the
+  feed. Your own events in the target calendar are left alone (except with `--cleanup`), so
+  choosing the primary calendar by accident does no harm.
+- The event list is read completely, including deleted events.
+- Series: the main event stays the main event, `RECURRENCE-ID` becomes an exception or a cancellation,
+  `EXDATE`/`RDATE` are copied.
+- Rate limits (403/429/5xx): waits and retries up to six times.
+- Delete protection: if the feed is empty or much smaller than the Google calendar, nothing is deleted.
+- Language and region settings do not affect what is written to Google: switching the language never rewrites or duplicates events.
+- The log is rotated at 5 MB (`sync.log.1`).
 
-**Outlook/Exchange veröffentlicht Kalender ohne Erinnerungen** – der ICS-Link enthält keine
-`VALARM`-Blöcke, egal was in Outlook eingestellt ist. Bis 1.1 setzte teams-sync deshalb gar keine
-Erinnerung; Google nahm den Standard des Zielkalenders, und der ist bei neu angelegten Kalendern leer.
+## Reminders (since 1.2)
 
-- Steht ein `VALARM` im Feed (andere Quellen als Outlook), wird er übernommen: DISPLAY/AUDIO →
-  Benachrichtigung, EMAIL → E-Mail. `TRIGGER` relativ (auch `RELATED=END` und Wochen) oder absolut.
-  Erinnerungen nach Terminbeginn kann Google nicht darstellen, sie fallen weg; höchstens 5 je Termin.
-- Termine ohne `VALARM` bekommen `erinnerungMinuten` bzw. `erinnerungGanztagMinuten`, z. B.
-  `"erinnerungMinuten": 15` (wie Outlooks Voreinstellung) und `"erinnerungGanztagMinuten": []`.
-- Ohne diese Schlüssel verhält sich 1.2 wie 1.1: kein Neuschreiben, Standard des Google-Kalenders.
-- Ab 1.3 lässt sich `erinnerungMinuten` auch in der Oberfläche setzen („Vor Termin benachrichtigen“).
-- Die Erinnerung zählt zum Fingerabdruck: Nach einer Änderung der Vorgabe schreibt der nächste Lauf
-  einmalig alle betroffenen Termine neu.
+**Outlook/Exchange publishes calendars without reminders** – the ICS link contains no
+`VALARM` blocks, no matter what is set in Outlook. Up to 1.1, teams-sync therefore set no
+reminder at all; Google used the default of the target calendar, which is empty for new calendars.
 
-Hinweis zur Google-API: Im Feld `recurrence` muss `RRULE:` vorangestellt sein, `UNTIL` als
-`…T000000Z`. Ein Kalender mit sehr vielen Terminen lässt sich oft erst nach mehreren DELETE-Aufrufen
-löschen (HTTP 503, aber jeder Versuch entfernt einige tausend Termine).
+- If the feed contains a `VALARM` (sources other than Outlook), it is copied: DISPLAY/AUDIO →
+  notification, EMAIL → email. `TRIGGER` can be relative (including `RELATED=END` and weeks) or absolute.
+  Google cannot show reminders after the start of an event, so they are dropped; at most 5 per event.
+- Events without `VALARM` get `erinnerungMinuten` or `erinnerungGanztagMinuten`, for example
+  `"erinnerungMinuten": 15` (like Outlook's default) and `"erinnerungGanztagMinuten": []`.
+- Without these fields, 1.2 behaves like 1.1: nothing is rewritten, the default of the Google calendar applies.
+- Since 1.3, `erinnerungMinuten` can also be set in the window ("Notify before events").
+- The reminder is part of the fingerprint: after you change the setting, the next run
+  rewrites all affected events once.
 
-## Dateien
+About the Google API: in the `recurrence` field, the rule needs the prefix `RRULE:` and `UNTIL` must look like
+`…T000000Z`. A calendar with very many events can often only be deleted after several DELETE requests
+(HTTP 503, but each attempt removes a few thousand events).
 
-| Datei | Inhalt |
+## Files
+
+| File | Contents |
 |---|---|
-| `Einstieg.cs` | Start: Oberfläche oder Abgleich |
-| `Program.cs` | ICS-Parser und Abgleich |
-| `GoogleKonto.cs` | Google-Anmeldung (OAuth Loopback + PKCE), Token erneuern, Kalenderliste, Kalender anlegen |
-| `Fenster.cs` | Oberfläche |
-| `icon/` | Programmsymbol (16–256 px, jede Größe eigens gezeichnet), erzeugt mit `python icon/erzeuge-icon.py` (Pillow) |
+| `Einstieg.cs` | start: window or sync |
+| `Program.cs` | ICS parser and sync |
+| `GoogleKonto.cs` | Google sign-in (OAuth loopback + PKCE), token refresh, calendar list, new calendar |
+| `Fenster.cs` | window |
+| `Sprache.cs` | language selection and English texts |
+| `icon/` | program icon (16–256 px, each size drawn separately), created with `python icon/erzeuge-icon.py` (Pillow) |
 
-## Bauen
+## Build
 
 ```
 dotnet publish -c Release -o dist
 ```
 
-`RollForward=Major` ist gesetzt, die EXE läuft auch mit neueren .NET-Laufzeiten (Windows-Desktop-Laufzeit nötig).
+`RollForward=Major` is set, so the EXE also runs with newer .NET versions (Windows Desktop Runtime required).
 
-## Weitere Doku
+## More documentation
 
-- [CHANGELOG.md](CHANGELOG.md) – Änderungen je Version
-- [docs/entwicklung.md](docs/entwicklung.md) – Technik, Fallen, Unterschiede zum PowerShell-Vorgänger, Aktualisieren auf einem Server, Tests
-- `tests/oberflaeche-test.ps1` – Oberflächentest (ohne Google-Zugriffe)
+- [CHANGELOG.md](CHANGELOG.md) – changes in each version
+- [docs/entwicklung.md](docs/entwicklung.md) – technical notes, pitfalls, updating on a server, tests (in German)
+- `tests/oberflaeche-test.ps1` – window test (no Google access); `tests/sprache-test.ps1` – checks that all texts are translated
 
-## Lizenz
+## License
 
-MIT, siehe [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

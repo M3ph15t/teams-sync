@@ -12,9 +12,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>teams-sync</AssemblyName>
     <RootNamespace>TeamsSync</RootNamespace>
-    <Version>1.3.0</Version>
+    <Version>1.4.0</Version>
     <ApplicationIcon>icon\teams-sync.ico</ApplicationIcon>
-    <Product>Teams-Sync (ICS nach Google-Kalender)</Product>
+    <Product>Teams-Sync (ICS → Google Calendar)</Product>
     <Authors>M3ph15t</Authors>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
