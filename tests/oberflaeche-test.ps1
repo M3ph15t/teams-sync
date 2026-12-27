@@ -160,8 +160,14 @@ function Waehle($s, $eintrag) {
   $c = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)
   foreach ($k in $s.F.FindAll($TS::Descendants, $c)) {
     $muster = $k.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-    $muster.Expand(); Start-Sleep -Milliseconds 300
-    $e = $k.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $eintrag)))
+    $bedingung = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $eintrag)
+    $e = $null
+    # Die Liste erscheint je nach Last verschieden schnell und klappt zu, wenn das Fenster den Fokus verliert
+    for ($i = 0; $i -lt 8 -and -not $e; $i++) {
+      if ($muster.Current.ExpandCollapseState -ne 'Expanded') { try { $s.F.SetFocus() } catch { }; $muster.Expand() }
+      Start-Sleep -Milliseconds 250
+      $e = $k.FindFirst($TS::Descendants, $bedingung)
+    }
     if ($e) { $e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() }
     $muster.Collapse(); Start-Sleep -Milliseconds 500
     if ($e) { return }
